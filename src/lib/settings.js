@@ -60,6 +60,9 @@ export const DEFAULT_SETTINGS = {
   send_window_end: '15',
   send_catchup_minutes: '120', // after the window: emails that missed their time (connection drop, app closed) still go out
   send_days: '1,2,3,4,5',     // Mon-Fri
+  // Share each day's emails between B2B (offers A and B) and B2C (offer C, local businesses).
+  segment_split_enabled: '0',
+  segment_b2c_percent: '50',
   min_minutes_between_sends: '2',   // shortest gap between two emails (minutes)
   max_minutes_between_sends: '20',  // usual longest gap; a few longer breaks are added to fill the window
   send_spread: '1',                 // 1 = random, human-like send times across the whole window
@@ -75,6 +78,7 @@ export const DEFAULT_SETTINGS = {
   followup_enabled: '1',
   followup_after_days: '4',
   max_followups: '1',
+  followup_daily_limit: '10', // follow-ups per day, on top of the daily limit for new emails
   reserve_target_days: '30',
 
   // Phase 2/11: research automation

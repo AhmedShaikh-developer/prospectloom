@@ -6,7 +6,7 @@ import { getSetting, getNum, getBool } from '../lib/settings.js';
 import { reportTimezone, parseTs, dayStartIn, nextDayStartIn } from '../lib/clock.js';
 import * as engine from './engine.js';
 import { isRunning as researchRunning, progress as researchProgress } from './research.js';
-import { sendPlan, quotaStatus, zonedDayStart, zonedNow, inSendWindow, catchUpUntil, bounceGuard } from './outreach.js';
+import { sendPlan, quotaStatus, followupQuota, zonedDayStart, zonedNow, inSendWindow, catchUpUntil, bounceGuard, segmentPlan, SEGMENTS } from './outreach.js';
 import { mailPause } from '../integrations/mailer.js';
 import * as imap from '../integrations/imap.js';
 import { listSources } from './sources.js';
@@ -96,7 +96,7 @@ function writingRow(now) {
   const job = runningJob('autopilot');
   if (job) return { ...row, state: 'running', reason: job.message || "Writing today's emails." };
   if (!getBool('autopilot_enabled')) return { ...row, state: 'off', reason: 'Autopilot is off: you write and approve each email yourself in Outreach.', fix: { href: '#/', text: 'Turn on autopilot' } };
-  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind != 'reply'");
+  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'");
   const held = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind = 'intro' AND writer IN ('ai','human')");
   const aiWait = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind = 'intro' AND ai_error IS NOT NULL AND (writer IS NULL OR writer = 'template')");
   const ready = count("SELECT COUNT(*) AS n FROM companies WHERE status = 'READY'");
@@ -107,9 +107,17 @@ function writingRow(now) {
     const err = q.get("SELECT ai_error AS e FROM messages WHERE status = 'draft' AND kind = 'intro' AND ai_error IS NOT NULL ORDER BY id DESC LIMIT 1")?.e || '';
     return { ...row, ...next, state: 'paused', reason: `${plural(aiWait, 'email')} waiting for the AI writer (${err.slice(0, 140)}). Template emails are never sent instead; it tries again ${/reach Groq|fetch failed|Groq error 5/i.test(err) ? 'every 10 minutes until Groq answers' : 'every hour'}.`, fix: /API key/.test(err) ? { href: '#/settings?tab=ai', text: 'Check the Groq key' } : null };
   }
-  if (approved && approved >= remaining) return { ...row, ...next, state: 'done', reason: `${plural(approved, 'email')} written and approved, enough for the next sends. It checks every hour for more.` };
+  const sp = segmentPlan(now);
+  const enough = sp.enabled ? SEGMENTS.every((s) => sp[s].approved >= sp[s].left) && approved > 0 : approved && approved >= remaining;
+  if (enough) return { ...row, ...next, state: 'done', reason: `${plural(approved, 'new email')} written and approved, enough for the next sends${sp.enabled ? ` (${splitWords(sp)})` : ''}. It checks every hour for more.` };
   if (!ready) return { ...row, ...next, state: 'waiting', reason: 'No lead is ready to email yet. Research finds more; this checks every hour.' };
-  return { ...row, ...next, state: 'active', reason: `Writes one personal email per ready lead (${fmt(ready)} ready) and approves it, every hour.` };
+  return { ...row, ...next, state: 'active', reason: `Writes one personal email per ready lead (${fmt(ready)} ready) and approves it, every hour.${sp.enabled ? ` Today's new emails are shared: ${splitWords(sp)}.` : ''}` };
+}
+
+/** "B2B 3 of 8, B2C 1 of 7" (sent of today's share), plus why one side took the other's room. */
+function splitWords(sp) {
+  const words = `B2B ${sp.b2b.sent} of ${sp.b2b.quota}, B2C ${sp.b2c.sent} of ${sp.b2c.quota}`;
+  return sp.shifted ? `${words}; no ${sp.shifted === 'b2c' ? 'B2C' : 'B2B'} lead is ready, so ${sp.shifted === 'b2c' ? 'B2B' : 'B2C'} takes its place today` : words;
 }
 
 function sendingRow(now) {
@@ -119,7 +127,7 @@ function sendingRow(now) {
   const row = {
     key: 'sending', label: 'Sending emails', href: '#/outreach',
     last: q.get("SELECT MAX(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t,
-    progress: { value: plan.sent, max: plan.limit, label: `sent for ${plan.dayLabel}` },
+    progress: { value: plan.sent, max: plan.limit, label: `new emails sent for ${plan.dayLabel}` },
     window: { start: iso(w.start), end: iso(w.end), from: plan.windowStart, to: plan.windowEnd, timezone: tz, city: city(tz) },
   };
   if (!getBool('auto_send_enabled') && !getBool('autopilot_enabled')) return { ...row, state: 'off', reason: 'Automatic sending is off. Approved emails wait until you press Send.' };
@@ -133,23 +141,41 @@ function sendingRow(now) {
     return { ...row, state: 'paused', reason: `Mailbox connection lost: ${mp.error}${how}`, next: mp.paused ? mp.until : iso(now), nextLabel: 'Tests the connection',
       fix: mp.kind === 'auth' ? { href: '#/integrations', text: 'Check the mailbox' } : null };
   }
-  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved'");
+  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'");
   const hours = `Sending hours are ${plan.windowStart}–${plan.windowEnd} in ${row.window.city}, while your recipients are at work.`;
+  // Follow-ups have their own daily limit and go out between the new emails.
+  const fq = followupQuota(now);
+  const inWindow = inSendWindow(now);
+  const fuGoing = inWindow && fq.remaining > 0 && fq.waiting > 0;
+  const fuWords = fq.limit > 0 ? ` Follow-ups are separate: ${fq.sent} of up to ${fq.limit} sent today${fq.waiting ? `, ${fmt(fq.waiting)} waiting` : ''}.` : ' Follow-ups are off (their daily limit is 0).';
   if (plan.sent >= plan.limit) {
-    return { ...row, state: 'done', reason: `All ${plan.limit} emails for ${plan.dayLabel} are sent (your warm-up limit). ${hours}`, next: iso(nextWindowStart(now, { afterToday: true })), nextLabel: 'Next sending day' };
+    if (fuGoing) return { ...row, state: 'active', reason: `All ${plan.limit} new emails for ${plan.dayLabel} are sent.${fuWords} They go out a few minutes apart until ${plan.windowEnd}.`, next: iso(now), nextLabel: 'Next follow-up' };
+    return { ...row, state: 'done', reason: `All ${plan.limit} new emails for ${plan.dayLabel} are sent (your daily limit).${fuWords} ${hours}`, next: iso(nextWindowStart(now, { afterToday: true })), nextLabel: 'Next sending day' };
   }
-  if (!inSendWindow(now)) {
+  if (!inWindow) {
     const until = catchUpUntil(now);
     if (until != null && plan.behind > 0 && approved) {
       const end = `${String(Math.floor(until / 60) % 24).padStart(2, '0')}:${String(until % 60).padStart(2, '0')}`;
-      return { ...row, state: 'active', reason: `Catching up: ${plural(plan.limit - plan.sent, 'email')} for ${plan.dayLabel} missed ${plan.limit - plan.sent === 1 ? 'its' : 'their'} time (connection drop or the app was closed), so ${plan.limit - plan.sent === 1 ? 'it goes' : 'they go'} out a few minutes apart until ${end} in ${row.window.city}.`, next: iso(now), nextLabel: 'Next email' };
+      return { ...row, state: 'active', reason: `Catching up: ${plural(plan.limit - plan.sent, 'new email')} for ${plan.dayLabel} missed ${plan.limit - plan.sent === 1 ? 'its' : 'their'} time (connection drop or the app was closed), so ${plan.limit - plan.sent === 1 ? 'it goes' : 'they go'} out a few minutes apart until ${end} in ${row.window.city}.`, next: iso(now), nextLabel: 'Next email' };
     }
-    return { ...row, state: 'waiting', reason: `Outside sending hours. ${hours}${approved ? ` ${plural(approved, 'email')} ready to go.` : ' Nothing is approved yet.'}`, next: iso(nextWindowStart(now)), nextLabel: 'Sending starts' };
+    return { ...row, state: 'waiting', reason: `Outside sending hours. ${hours}${approved ? ` ${plural(approved, 'new email')} ready to go.` : ' No new email is approved yet.'}${fuWords}`, next: iso(nextWindowStart(now)), nextLabel: 'Sending starts' };
   }
-  if (!approved) return { ...row, state: 'waiting', reason: 'Inside sending hours, but no email is approved yet. Autopilot writes more within the hour.' };
+  if (!approved) {
+    if (fuGoing) return { ...row, state: 'active', reason: `No new email is approved yet; autopilot writes more within the hour.${fuWords}`, next: iso(now), nextLabel: 'Next follow-up' };
+    return { ...row, state: 'waiting', reason: `Inside sending hours, but no email is approved yet. Autopilot writes more within the hour.${fuWords}` };
+  }
+  const sp = segmentPlan(now);
+  if (sp.enabled) {
+    const open = SEGMENTS.filter((s) => sp[s].left > 0);
+    const label = (s) => (s === 'b2c' ? 'B2C' : 'B2B');
+    if (open.length && !open.some((s) => sp[s].approved)) {
+      const full = SEGMENTS.filter((s) => !open.includes(s));
+      return { ...row, state: fuGoing ? 'active' : 'waiting', reason: `${full.length ? `Today's ${full.map(label).join(' and ')} share is sent. ` : ''}The ${open.map(label).join(' and ')} emails are still being written; autopilot writes more within the hour. ${splitWords(sp)}.${fuWords}` };
+    }
+  }
   const slot = plan.slots[Math.max(plan.sent, plan.due)];
   const at = slot ? new Date(ds.getTime() + slot.atMin * MIN) : now;
-  return { ...row, state: 'active', reason: `Sending at random, human-like times (${getNum('min_minutes_between_sends')}–${getNum('max_minutes_between_sends')} min apart, with breaks). ${plan.sent} of ${plan.limit} sent.`,
+  return { ...row, state: 'active', reason: `Sending at random, human-like times (${getNum('min_minutes_between_sends')}–${getNum('max_minutes_between_sends')} min apart, with breaks). ${plan.sent} of ${plan.limit} new emails sent${sp.enabled ? ` (${splitWords(sp)}, taking turns)` : ''}.${fuWords}`,
     next: iso(at > now ? at : now), nextLabel: 'Next email' };
 }
 

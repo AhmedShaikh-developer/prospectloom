@@ -224,8 +224,14 @@ function sendPlanStrip(t) {
     : w.braked ? `Warm-up paused at ${w.limit}/day — too many bounces this week`
       : !w.started ? `Warm-up starts with your first email: ${w.base}/day for ${w.hold} days, then +${w.step} every ${w.every} days up to ${w.max}/day`
         : `Warm-up day ${w.day}: ${w.limit}/day${w.nextLimit ? ` → ${w.nextLimit}/day from ${fmtDate(w.nextDate)}` : ' (maximum reached)'}`;
+  const sp = t.split;
+  const side = (s) => (s === 'b2c' ? 'B2C' : 'B2B');
+  const fq = t.followups;
+  const fu = fq ? `<div class="small-t" data-testid="followup-status">${fq.limit > 0 ? `Follow-ups, separate from the ${p.limit}: <strong>${fq.sent} of up to ${fq.limit}</strong> today${fq.waiting ? ` · ${fq.waiting} waiting` : ''}` : 'Follow-ups are off (their daily limit is 0)'} · answers to replies are not limited here</div>` : '';
+  const split = sp?.enabled ? `<div class="small-t" data-testid="split-status">Shared today: <strong>B2B ${sp.b2b.sent} of ${sp.b2b.quota}</strong> · <strong>B2C ${sp.b2c.sent} of ${sp.b2c.quota}</strong>, taking turns${sp.shifted ? ` · no ${side(sp.shifted)} lead is ready, so ${side(sp.shifted === 'b2c' ? 'b2b' : 'b2c')} takes its place` : ''}</div>` : '';
   return `<div class="plan-strip" data-testid="send-plan">
-    <div class="small-t"><strong>Sending day ${esc(p.dayLabel || '')} (${esc(p.timezone)}): ${p.limit} emails at ${p.spread ? 'random times' : 'the window start'}, ${p.windowStart}–${p.windowEnd}</strong> · ${p.sent} of ${p.limit} sent${p.next ? ` · next ≈ <strong>${p.next}</strong>` : ''}</div>
+    <div class="small-t"><strong>Sending day ${esc(p.dayLabel || '')} (${esc(p.timezone)}): ${p.limit} new emails at ${p.spread ? 'random times' : 'the window start'}, ${p.windowStart}–${p.windowEnd}</strong> · ${p.sent} of ${p.limit} sent${p.next ? ` · next ≈ <strong>${p.next}</strong>` : ''}</div>
+    ${split}${fu}
     <div class="hint small-t">The daily limit follows your recipients' day; your dashboard days follow your own clock.</div>
     <div class="slot-chips">${chips}</div>
     <div class="hint" data-testid="warmup-status">${esc(warm)} · <a href="#/settings?tab=schedule">change</a></div></div>`;
@@ -1339,17 +1345,21 @@ async function renderSettings({ params = {} } = {}) {
       ${f('bounce_guard_enabled', 'Pause automatic sending if more than 5% of the last 7 days’ emails bounce (protects your domain)', { type: 'checkbox' })}
       ${f('watch_leads_folder', 'Import new CSV files from the “leads csv” folder automatically', { type: 'checkbox' })}</div>
       <div class="card" data-testid="volume-settings"><h2>Volume, timing &amp; warm-up</h2><p class="sub" style="margin:-6px 0 14px">Each day's emails go out at random times across the window — a few minutes apart, then a longer break, like a person working through a list. A 6-hour window (e.g. 9–15) is recommended.</p>
-      <div class="grid g3">${f('daily_send_limit', 'Daily limit (warm-up starting level)', { type: 'number' })}${f('send_days', 'Send days (0=Sun … 6=Sat)')}
+      <div class="grid g3">${f('daily_send_limit', 'New emails per day (warm-up starting level; follow-ups and answers are separate)', { type: 'number' })}${f('send_days', 'Send days (0=Sun … 6=Sat)')}
       ${f('send_window_start', 'Send window start (hour)', { type: 'number' })}${f('send_window_end', 'Send window end (hour)', { type: 'number' })}${f('send_catchup_minutes', 'Catch-up after the window (minutes): emails that missed their time still go out', { type: 'number' })}${f('reserve_target_days', 'Reserve target (days)', { type: 'number' })}
       ${f('min_minutes_between_sends', 'Shortest gap between emails (minutes)', { type: 'number' })}${f('max_minutes_between_sends', 'Usual longest gap (minutes)', { type: 'number' })}</div>
       ${f('send_spread', 'Send at random, human-like times across the whole window (recommended — protects your domain)', { type: 'checkbox' })}
+      <h3>B2B and B2C</h3>
+      ${f('segment_split_enabled', 'Share each day\'s emails between B2B (offers A and B) and B2C (offer C, local businesses)', { type: 'checkbox' })}
+      <div class="grid g3">${f('segment_b2c_percent', 'B2C share of each day (%)', { type: 'number' })}</div>
+      <p class="small-t muted" id="split-preview" data-testid="split-preview"></p>
       <h3>Warm-up</h3>
       ${f('warmup_enabled', 'Raise the daily limit automatically over time (recommended for a new mailbox)', { type: 'checkbox' })}
       <div class="grid g4">${f('warmup_hold_days', 'Keep the starting limit for (days)', { type: 'number' })}${f('warmup_step', 'Then add (emails per day)', { type: 'number' })}${f('warmup_every_days', 'Every (days)', { type: 'number' })}${f('warmup_max', 'Up to (emails per day)', { type: 'number' })}</div>
       <p class="small-t muted" id="warmup-preview" data-testid="warmup-preview"></p>
       ${f('auto_send_enabled', 'Auto-send APPROVED messages during the send window (never sends unapproved drafts)', { type: 'checkbox' })}
       ${f('auto_draft_enabled', 'Auto-generate the day\'s drafts each morning (you still approve them)', { type: 'checkbox' })}
-      <div class="grid g3">${f('followup_after_days', 'Follow-up after (days)', { type: 'number' })}${f('max_followups', 'Max follow-ups', { type: 'number' })}</div>${f('followup_enabled', 'Draft follow-ups for unanswered intros', { type: 'checkbox' })}</div>
+      <div class="grid g3">${f('followup_after_days', 'Follow-up after (days)', { type: 'number' })}${f('max_followups', 'Max follow-ups', { type: 'number' })}${f('followup_daily_limit', 'Follow-ups per day (on top of the new emails)', { type: 'number' })}</div>${f('followup_enabled', 'Draft follow-ups for unanswered intros', { type: 'checkbox' })}</div>
       <div class="card"><h2>Research automation</h2>${f('research_auto_enabled', 'Run research batches automatically', { type: 'checkbox' })}<div class="grid g3">${f('research_interval_minutes', 'Interval (minutes)', { type: 'number' })}${f('research_batch_size', 'Batch size', { type: 'number' })}${f('research_rescreen_hours', 'Re-screen after (hours)', { type: 'number' })}${f('email_recheck_days', 'Re-verify email after (days)', { type: 'number' })}${f('dedup_recheck_days', 'Re-run dedup after (days)', { type: 'number' })}${f('qualified_target', 'Qualified-company target', { type: 'number' })}</div></div>`,
     templates: `<div class="card"><h2>Email templates</h2><p class="sub" style="margin:-6px 0 14px">Variables: {{first_name}} {{company}} {{personalization}} {{angle}} {{offer_pitch}} {{offer_name}} {{sender_name}} {{sender_company}} {{dm_title}}. “first_name” falls back to “there” unless the recipient is the decision-maker's own published email. {{angle}} is an industry-specific sentence.</p>
       <h3>Offer A</h3>${f('template_a_subject', 'Subject')}${f('template_a_body', 'Body', { type: 'textarea' })}<h3>Offer B</h3>${f('template_b_subject', 'Subject')}${f('template_b_body', 'Body', { type: 'textarea' })}<h3>Offer C (local / B2C)</h3>${f('template_c_subject', 'Subject')}${f('template_c_body', 'Body', { type: 'textarea' })}<h3>Follow-up</h3>${f('template_followup_body', 'Body', { type: 'textarea' })}</div>`,
@@ -1395,6 +1405,18 @@ async function renderSettings({ params = {} } = {}) {
   ['daily_send_limit', 'warmup_enabled', 'warmup_hold_days', 'warmup_step', 'warmup_every_days', 'warmup_max', 'send_spread', 'send_window_start', 'send_window_end', 'min_minutes_between_sends', 'max_minutes_between_sends']
     .forEach((k) => $(`[name="${k}"]`)?.addEventListener('input', warmPreview));
   warmPreview();
+  const splitPreview = () => {
+    const el = $('#split-preview'); if (!el) return;
+    if (!$('[name="segment_split_enabled"]')?.checked) { el.textContent = 'Off: emails go out in the order they were approved, B2B and B2C mixed.'; return; }
+    const limit = Math.max(1, Number($('[name="daily_send_limit"]')?.value || 0));
+    const pct = Math.min(100, Math.max(0, Math.round(Number($('[name="segment_b2c_percent"]')?.value || 0))));
+    const b2c = (limit * pct) / 100; const lo = Math.floor(b2c); const hi = Math.ceil(b2c);
+    const share = lo === hi ? `${limit - lo} B2B + ${lo} B2C every day`
+      : `${limit - lo} B2B + ${lo} B2C one day, ${limit - hi} + ${hi} ${b2c - lo === 0.5 ? 'the next' : 'on some days'}, so over the weeks it is exactly ${pct}% B2C`;
+    el.textContent = `At ${limit} a day: ${share}. They take turns through the day. Only new emails are shared; follow-ups have their own daily limit. If one side has no ready lead left, the other takes its place that day.`;
+  };
+  ['segment_split_enabled', 'segment_b2c_percent', 'daily_send_limit'].forEach((k) => $(`[name="${k}"]`)?.addEventListener('input', splitPreview));
+  splitPreview();
   wireIntegrations();
   wireSecurity(params);
 }

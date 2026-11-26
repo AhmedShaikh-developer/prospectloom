@@ -25,6 +25,8 @@ find leads → research their website → one personal email per lead → send a
 - **Careful sending:**
   - random send times across a 6-hour window, different every day;
   - an automatic warm-up (10/day for 14 days, then up to 40);
+  - optionally, each day's new emails shared between B2B and B2C leads (e.g. 15 a day: 8 and 7, taking turns);
+  - follow-ups on their own daily limit, so they never take the place of new emails (answers to replies are separate too);
   - a bounce guard, and opt-outs that are always honoured.
 - **Source performance:** every lead remembers where it came from, and the Performance page compares reply, interest and bounce rates per platform. You can see which source deserves more effort.
 - **Accounts:** sign-in with two-factor authentication. Every account gets its own private workspace. Dark and light themes are included.
@@ -141,6 +143,8 @@ Every company's own website is read (up to 10 pages, robots.txt respected): what
    - A quality gate rejects placeholders, links, hype and invented numbers, and falls back to your template.
    - It approves the emails and sends them at **random, human-like times** across the window (default 9:00–15:00 in the recipients' timezone): mostly 2–8 minutes apart, sometimes up to 20, with 2–4 longer breaks, so the day's emails stretch over about six hours. The times are different every day, never in a burst (if the app was closed, missed emails catch up a few minutes apart). "Today" is the recipients' day, not your Mac's.
    - **Warm-up** (Settings → Autopilot & schedule → Volume, timing & warm-up): 10/day for the first 14 days after your first email, then +5 every 7 days up to 40/day. If more than 3% bounce, it drops back to the starting level. The dashboard shows every planned send time and the warm-up day.
+   - **The daily limit is for new emails only.** Follow-ups have their own limit (Follow-ups per day, default 10) and go out between the new emails, a random few minutes after the last one, inside the send window. Answers to replies are not counted in either.
+   - **B2B and B2C** (same settings tab, off by default): share each day's new emails between B2B leads (offers A and B) and B2C leads (offer C, local businesses). At 50%, 15 a day is 8 B2B + 7 B2C one day and 7 + 8 the next. Autopilot writes each side its own share and the two take turns through the day. If one side has no ready lead left, the other takes its place that day.
    - Each email is re-checked right before sending.
    - **Bounce guard**: automatic sending pauses if more than 5% of the last 7 days' emails bounced (once at least 20 were sent).
 3. **Replies & pipeline**: the mailbox syncs every 10 minutes. Opt-outs and bounces are suppressed permanently.

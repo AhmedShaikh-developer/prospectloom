@@ -130,13 +130,14 @@ export function checkEligibility(message) {
 }
 
 /** Create intro drafts for the top-N READY companies (does not send). */
-export function generateDrafts({ limit, companyIds } = {}) {
+export function generateDrafts({ limit, companyIds, segment } = {}) {
   const n = limit ?? quotaStatus().limit;
   const only = (companyIds || []).map(Number).filter(Boolean);
   const rows = q.all(`
     SELECT c.* FROM companies c
     WHERE c.status = 'READY'
       ${only.length ? `AND c.id IN (${only.join(',')})` : ''}
+      ${SEG_SQL[segment] ? `AND ${SEG_SQL[segment]}` : ''}
       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.company_id = c.id AND m.kind = 'intro' AND m.status IN ('draft','approved','blocked','sent','bounced'))
     ORDER BY c.fit_score DESC, COALESCE(c.gap_score, 0) DESC, c.ready_at ASC LIMIT :n`, { n: only.length ? only.length : n });
   const created = [];
@@ -223,9 +224,13 @@ export function cancelMessages(ids) {
   return n;
 }
 
-/** "Today" is the recipients' day (send timezone), not the server's — a US window can cross midnight in Pakistan. */
-export function sentToday(d = new Date()) {
-  return q.get("SELECT COUNT(*) AS n FROM messages WHERE status IN ('sent','bounced') AND kind != 'reply' AND sent_at >= :start", { start: zonedDayStart(d).toISOString() }).n;
+/**
+ * Emails of one kind sent "today": new emails (intro) by default, or follow-ups. Each has its own daily
+ * limit; answers to replies are never counted. "Today" is the recipients' day (send timezone), not the
+ * server's — a US window can cross midnight in Pakistan.
+ */
+export function sentToday(d = new Date(), kind = 'intro') {
+  return q.get("SELECT COUNT(*) AS n FROM messages WHERE status IN ('sent','bounced') AND kind = :kind AND sent_at >= :start", { kind, start: zonedDayStart(d).toISOString() }).n;
 }
 
 // ---------------------------------------------------------------- warm-up: the daily limit grows by itself
@@ -255,10 +260,100 @@ export function warmupPlan(d = new Date()) {
   return { enabled: true, base, limit, day, hold, step, every, max, braked, started: !!first, nextLimit: nextDay ? levelOn(nextDay) : null, nextDate };
 }
 
+/** The daily limit for new emails (the warm-up sets it). Follow-ups and answers to replies are separate. */
 export function quotaStatus(d = new Date()) {
   const limit = warmupPlan(d).limit;
   const sent = sentToday(d);
   return { limit, sent, remaining: Math.max(0, limit - sent) };
+}
+
+/** Follow-ups have their own daily limit (followup_daily_limit), on top of the new emails. */
+export function followupQuota(d = new Date()) {
+  const limit = Math.max(0, getNum('followup_daily_limit'));
+  const sent = sentToday(d, 'follow_up');
+  const waiting = q.get(`SELECT COUNT(*) AS n FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'follow_up'
+    AND (c.followup_after IS NULL OR c.followup_after <= :now)`, { now: d.toISOString() }).n;
+  return { limit, sent, remaining: Math.max(0, limit - sent), waiting };
+}
+
+// ---------------------------------------------------------------- B2B / B2C split of the daily limit
+// B2C = offer C (local, consumer-facing businesses). B2B = offers A and B (and a lead without an offer).
+export const SEGMENTS = ['b2b', 'b2c'];
+const SEG_SQL = { b2b: "COALESCE(c.offer, '') != 'C'", b2c: "COALESCE(c.offer, '') = 'C'" };
+const SEG_CASE = "CASE WHEN COALESCE(c.offer, '') = 'C' THEN 'b2c' ELSE 'b2b' END";
+
+/** B2C emails on day number `day` out of `limit` at `pct` percent. An uneven share alternates day by day
+ *  (15 at 50% gives 7, 8, 7, 8 …), so over the weeks each side gets exactly its percentage. */
+export function b2cShare(limit, pct, day) {
+  const p = Math.round(Math.min(100, Math.max(0, Number(pct) || 0)));
+  return Math.floor(((day + 1) * limit * p) / 100) - Math.floor((day * limit * p) / 100);
+}
+const dayNumber = (d) => Math.round(Date.parse(`${zonedClock(d).key}T00:00:00Z`) / 86400_000);
+
+function countBySegment(where, params = {}) {
+  const out = { b2b: 0, b2c: 0 };
+  for (const r of q.all(`SELECT ${SEG_CASE} AS seg, COUNT(*) AS n FROM messages m LEFT JOIN companies c ON c.id = m.company_id WHERE ${where} GROUP BY seg`, params)) out[r.seg] = r.n;
+  return out;
+}
+
+/** Something left to send on this side: a draft being written, or a ready lead without an email yet. */
+function segmentHasLeads(seg) {
+  return !!q.get(`SELECT 1 AS y FROM companies c WHERE (
+      (c.status = 'READY' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.company_id = c.id AND m.kind = 'intro' AND m.status IN ('draft','approved','blocked','sent','bounced')))
+      OR EXISTS (SELECT 1 FROM messages m WHERE m.company_id = c.id AND m.kind = 'intro' AND m.status = 'draft' AND m.ai_attempts < ${MAX_AI_TRIES}))
+    AND ${SEG_SQL[seg]} LIMIT 1`);
+}
+
+/**
+ * How today's new emails are shared between B2B and B2C (Settings → Autopilot & schedule). Each side
+ * gets its share of the daily limit (follow-ups have their own limit and are not shared). A side with
+ * nothing left to send passes its room to the other, so the day still reaches the limit.
+ */
+export function segmentPlan(d = new Date()) {
+  const limit = quotaStatus(d).limit;
+  if (!getBool('segment_split_enabled')) return { enabled: false, limit };
+  const pct = Math.round(Math.min(100, Math.max(0, getNum('segment_b2c_percent'))));
+  const b2c = b2cShare(limit, pct, dayNumber(d));
+  const sent = countBySegment("m.status IN ('sent','bounced') AND m.kind = 'intro' AND m.sent_at >= :start", { start: zonedDayStart(d).toISOString() });
+  const approved = countBySegment("m.status = 'approved' AND m.kind = 'intro'");
+  const out = { enabled: true, limit, pct, shifted: null };
+  for (const s of SEGMENTS) {
+    const quota = s === 'b2c' ? b2c : limit - b2c;
+    out[s] = { quota, sent: sent[s], approved: approved[s], left: Math.max(0, quota - sent[s]) };
+  }
+  const empty = {};
+  const isEmpty = (s) => (empty[s] ??= !out[s].approved && !segmentHasLeads(s));
+  for (const [s, other] of [['b2b', 'b2c'], ['b2c', 'b2b']]) {
+    if (out[s].left > 0 && isEmpty(s) && !isEmpty(other)) {
+      out[other].quota += out[s].left; out[other].left += out[s].left;
+      out[s].quota -= out[s].left; out[s].left = 0;
+      out.shifted = s;
+    }
+  }
+  return out;
+}
+
+/**
+ * The next approved new email to send. With the split on it comes from the side furthest behind its
+ * share today, so B2B and B2C take turns through the day; a side whose share is sent waits for tomorrow.
+ */
+export function nextToSend(d = new Date()) {
+  const pick = (where = '') => q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'intro' ${where}
+    ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`)?.id ?? null;
+  const sp = segmentPlan(d);
+  if (!sp.enabled) return pick();
+  const open = SEGMENTS.filter((s) => sp[s].left > 0).sort((a, b) => sp[a].sent / sp[a].quota - sp[b].sent / sp[b].quota);
+  for (const s of open) {
+    const id = pick(`AND ${SEG_SQL[s]}`);
+    if (id) return id;
+  }
+  return null;
+}
+
+/** The next approved follow-up that is due (an out-of-office reply can push it back), oldest first. */
+export function nextFollowup(d = new Date()) {
+  return q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'follow_up'
+    AND (c.followup_after IS NULL OR c.followup_after <= :now) ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`, { now: d.toISOString() })?.id ?? null;
 }
 
 // ---------------------------------------------------------------- human-like send times
@@ -407,8 +502,13 @@ export async function sendOne(id, { actor = 'user' } = {}) {
   if (!m) throw new Error('Message not found');
   if (m.status !== 'approved') throw new Error(`Only approved messages can be sent (status: ${m.status})`);
   const isReply = m.kind === 'reply';
-  const quota = quotaStatus();
-  if (!isReply && quota.remaining <= 0) return { ok: false, reason: `Daily limit reached (${quota.limit})` };
+  if (m.kind === 'follow_up') {
+    const fq = followupQuota();
+    if (fq.remaining <= 0) return { ok: false, reason: `Daily follow-up limit reached (${fq.limit})` };
+  } else if (!isReply) {
+    const quota = quotaStatus();
+    if (quota.remaining <= 0) return { ok: false, reason: `Daily limit reached (${quota.limit})` };
+  }
   const el = checkEligibility(m);
   if (!el.ok) {
     q.run("UPDATE messages SET status = 'blocked', status_reason = :r WHERE id = :id", { r: el.reasons.join('; '), id });
@@ -460,11 +560,10 @@ export function bounceGuard() {
   return { ...r, rate: Math.round(rate * 1000) / 10, paused: getBool('bounce_guard_enabled') && r.sent >= 20 && rate > 0.05 };
 }
 
-/** Scheduler tick: send at most one approved message, honouring window, quota and spacing. */
-export async function autoSendTick() {
-  if (!getBool('auto_send_enabled') && !getBool('autopilot_enabled')) return { skipped: 'auto-send disabled' };
-  if (bounceGuard().paused) return { skipped: 'bounce guard' };
-  if (mailPause().paused) return { skipped: 'mailbox error' };
+const lastSentAt = () => q.get("SELECT MAX(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t;
+
+/** A new email whose time has come: inside the window (or catching up), under the daily limit, at today's random times. */
+function introDue() {
   const inWindow = inSendWindow();
   if (!inWindow && catchUpUntil() == null) return { skipped: 'outside send window' };
   if (quotaStatus().remaining <= 0) return { skipped: 'daily limit reached' };
@@ -472,14 +571,46 @@ export async function autoSendTick() {
   if (!inWindow && plan.behind === 0) return { skipped: 'outside send window' };
   if (plan.due === 0) return { skipped: 'waiting for the first send time', next: plan.slots[0]?.at };
   if (plan.sent >= plan.due) return { skipped: 'waiting for the next send time', next: plan.next };
-  const last = q.get("SELECT MAX(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t;
+  const last = lastSentAt();
   const minGap = plan.spread ? (plan.behind > 1 ? catchUpMinutes(plan.sent) : 1) : gapMinutes(plan.sent);
   if (last && Date.now() - new Date(last).getTime() < minGap * 60000) return { skipped: 'spacing' };
-  const next = q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind != 'reply'
-    AND NOT (m.kind = 'follow_up' AND c.followup_after IS NOT NULL AND c.followup_after > :now)
-    ORDER BY m.kind = 'follow_up' DESC, m.approved_at ASC LIMIT 1`, { now: nowIso() });
-  if (!next) return { skipped: 'nothing approved' };
-  return sendOne(next.id, { actor: 'scheduler' });
+  const id = nextToSend();
+  return id ? { id } : { skipped: 'nothing approved' };
+}
+
+/** Minutes a follow-up waits after the last email of any kind: random like a person (stable per day). */
+function followupGapMinutes(k, d = new Date()) {
+  const spread = getBool('send_spread');
+  const lo = spread ? Math.max(1, getNum('min_minutes_between_sends') || 2) : Math.max(0, getNum('min_minutes_between_sends'));
+  const hi = spread ? Math.max(lo + 2, getNum('max_minutes_between_sends') || 20) : Math.max(lo, getNum('max_minutes_between_sends'));
+  return lo + Math.round(seeded(zonedClock(d).key, `fu${k}`) * (hi - lo));
+}
+
+/** A follow-up, under its own daily limit, inside the send window, a random few minutes after the last email. */
+function followupDue(d = new Date()) {
+  const fq = followupQuota(d);
+  if (fq.limit <= 0) return { skipped: 'follow-ups off' };
+  if (fq.remaining <= 0) return { skipped: 'follow-up limit reached' };
+  if (!inSendWindow(d)) return { skipped: 'outside send window' };
+  const last = lastSentAt();
+  if (last && d.getTime() - new Date(last).getTime() < followupGapMinutes(fq.sent, d) * 60000) return { skipped: 'spacing' };
+  const id = nextFollowup(d);
+  return id ? { id } : { skipped: 'no follow-up due' };
+}
+
+/**
+ * Scheduler tick: send at most one approved message. New emails follow today's random send times and the
+ * daily limit; follow-ups fill the time in between under their own limit; never two at once.
+ */
+export async function autoSendTick() {
+  if (!getBool('auto_send_enabled') && !getBool('autopilot_enabled')) return { skipped: 'auto-send disabled' };
+  if (bounceGuard().paused) return { skipped: 'bounce guard' };
+  if (mailPause().paused) return { skipped: 'mailbox error' };
+  const intro = introDue();
+  if (intro.id) return sendOne(intro.id, { actor: 'scheduler' });
+  const fu = followupDue();
+  if (fu.id) return { ...(await sendOne(fu.id, { actor: 'scheduler' })), followup: true };
+  return { skipped: intro.skipped, next: intro.next, followups: fu.skipped };
 }
 
 /**
@@ -685,13 +816,24 @@ const MAX_AI_TRIES = 3;
  * for you in Outreach. Every message is still re-checked right before sending, within the daily limit.
  */
 export async function runAutopilot({ actor = 'autopilot', onProgress } = {}) {
-  const queued = q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'").n;
-  const room = Math.max(0, quotaStatus().remaining - queued);
   const out = { drafted: 0, aiWritten: 0, aiRejected: 0, waitingForAi: 0, approved: 0, blocked: 0, followups: 0, notes: [] };
   const aiOn = ai.isEnabled();
-  // Drafts already waiting (written in Email studio, or not yet written by AI), then fill the rest of today's room.
-  const waiting = q.all(`SELECT id, writer FROM messages WHERE status = 'draft' AND kind = 'intro' AND ai_attempts < ${MAX_AI_TRIES} ORDER BY id LIMIT :n`, { n: room });
-  const fresh = room - waiting.length > 0 ? generateDrafts({ limit: room - waiting.length }).ids : [];
+  // Today's room: the rest of the daily limit minus intros already approved. With the B2B/B2C split on,
+  // each side fills its own share, and the two are written in turn.
+  const sp = segmentPlan();
+  const rooms = sp.enabled
+    ? (() => { const queued = countBySegment("m.status = 'approved' AND m.kind = 'intro'"); return SEGMENTS.map((s) => [s, Math.max(0, sp[s].left - queued[s])]); })()
+    : [[null, Math.max(0, quotaStatus().remaining - q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'").n)]];
+  // Drafts already waiting (written in Email studio, or not yet written by AI), then fill the rest of the room.
+  const perSide = rooms.map(([seg, room]) => {
+    if (!room) return { waiting: [], fresh: [] };
+    const waiting = q.all(`SELECT m.id, m.writer FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'draft' AND m.kind = 'intro'
+      AND m.ai_attempts < ${MAX_AI_TRIES} ${seg ? `AND ${SEG_SQL[seg]}` : ''} ORDER BY m.id LIMIT :n`, { n: room });
+    return { waiting, fresh: room - waiting.length > 0 ? generateDrafts({ limit: room - waiting.length, segment: seg }).ids : [] };
+  });
+  const zip = (lists) => Array.from({ length: Math.max(0, ...lists.map((l) => l.length)) }, (_, i) => lists.map((l) => l[i])).flat().filter((x) => x !== undefined);
+  const waiting = zip(perSide.map((p) => p.waiting));
+  const fresh = zip(perSide.map((p) => p.fresh));
   out.drafted = fresh.length;
   const toWrite = aiOn ? [...waiting.filter((w) => !['ai', 'human'].includes(w.writer)).map((w) => w.id), ...fresh] : [];
   let down = null;

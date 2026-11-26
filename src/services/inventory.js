@@ -8,7 +8,7 @@ import * as imap from '../integrations/imap.js';
 import * as apollo from '../integrations/apollo.js';
 import * as ai from '../integrations/ai.js';
 import { listSources } from './sources.js';
-import { quotaStatus, bounceGuard, sendPlan, warmupPlan } from './outreach.js';
+import { quotaStatus, bounceGuard, sendPlan, warmupPlan, segmentPlan, followupQuota } from './outreach.js';
 
 export const MILESTONES = [30, 100, 140, 300, 600];
 
@@ -124,5 +124,5 @@ export function topMissing(evaluateFn, limit = 400) {
 }
 
 export function todayStatus() {
-  return { ...quotaStatus(), plan: sendPlan(), warmup: warmupPlan(), autoSend: getBool('auto_send_enabled') || getBool('autopilot_enabled'), autopilot: getBool('autopilot_enabled'), approved: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind != 'reply'").n, drafts: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind != 'reply'").n };
+  return { ...quotaStatus(), plan: sendPlan(), warmup: warmupPlan(), split: segmentPlan(), followups: followupQuota(), autoSend: getBool('auto_send_enabled') || getBool('autopilot_enabled'), autopilot: getBool('autopilot_enabled'), approved: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind != 'reply'").n, drafts: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind != 'reply'").n };
 }
