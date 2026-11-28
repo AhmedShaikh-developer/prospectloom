@@ -27,8 +27,15 @@ export const DEFAULT_SETTINGS = {
   report_timezone: '',          // your own timezone for daily reports (empty = this computer's timezone)
   // Also email addresses supplied by Clay/Apollo/your CSV files (domain must match; bounces are watched).
   allow_provider_emails: '0',
-  // Pause automatic sending when more than 5% of the last 7 days' emails bounced (min. 20 sent).
+  // Bounce guard: counts only real bounces (address/domain gone, refused as spam). Above bounce_guard_percent it
+  // switches to careful mode (bounce_careful_daily new emails a day, only to addresses re-checked on their own
+  // website first); above twice that, or 2+ spam refusals in a week, it stops until that clears. Min. 20 sent.
   bounce_guard_enabled: '1',
+  bounce_guard_percent: '5',
+  bounce_careful_daily: '5',
+  // Email checker, right before each new email: re-read their website to confirm the address is still published
+  // when it was last confirmed more than this many days ago (mail server and typo checks run every time).
+  email_presend_recheck_days: '30',
 
   // Lead engine (24/7 lead finding)
   engine_enabled: '0',

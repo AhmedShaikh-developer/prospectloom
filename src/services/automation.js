@@ -120,7 +120,21 @@ function splitWords(sp) {
   return sp.shifted ? `${words}; no ${sp.shifted === 'b2c' ? 'B2C' : 'B2B'} lead is ready, so ${sp.shifted === 'b2c' ? 'B2B' : 'B2C'} takes its place today` : words;
 }
 
+/** The bounce guard in plain words (careful mode is added in front of whatever the sending row says). */
+function guardWords(bg) {
+  const counted = `${bg.bounced} of the ${bg.window === '7 days' ? `${bg.sent} new emails of the last 7 days` : bg.window} really bounced (${bg.rate}%)`;
+  return `Careful mode: ${counted}, above your ${bg.limit}% limit. Today at most ${bg.carefulDaily} new emails go out, each only to an address confirmed on their own website just before sending; follow-ups carry on. Back to the full daily number once it is under ${bg.limit}%.`;
+}
+
 function sendingRow(now) {
+  const r = sendingState(now);
+  const bg = bounceGuard();
+  if (bg.careful && r.state !== 'off' && r.state !== 'paused') r.reason = `${guardWords(bg)} ${r.reason}`;
+  if (bg.careful) r.guard = 'careful';
+  return r;
+}
+
+function sendingState(now) {
   const plan = sendPlan(now);
   const ds = zonedDayStart(now); const w = windowOf(ds);
   const tz = getSetting('send_timezone');
@@ -132,7 +146,12 @@ function sendingRow(now) {
   };
   if (!getBool('auto_send_enabled') && !getBool('autopilot_enabled')) return { ...row, state: 'off', reason: 'Automatic sending is off. Approved emails wait until you press Send.' };
   const bg = bounceGuard();
-  if (bg.paused) return { ...row, state: 'paused', reason: `Paused to protect your domain: ${bg.rate}% of last week's emails bounced (the limit is 5%). It restarts once that drops.`, fix: { href: '#/replies', text: 'See bounces' } };
+  if (bg.paused) {
+    const why = bg.why === 'spam' ? `${bg.week.blocked} mail servers refused our emails as spam or for policy this week`
+      : `${bg.week.bounced} of the ${bg.week.sent} new emails of the last 7 days really bounced (${bg.week.rate}%, more than twice your ${bg.limit}% limit)`;
+    return { ...row, state: 'paused', guard: 'stopped', reason: `Stopped to protect your domain: ${why}. Follow-ups wait too. Temporary problems and forwarding failures are not counted. It starts again by itself in careful mode once that is out of the last 7 days, if nothing more bounces.`,
+      next: bg.resumes, nextLabel: 'Starts again (careful mode)', fix: { href: '#/replies', text: 'See bounces' } };
+  }
   const mp = mailPause();
   if (mp.error) {
     const how = mp.kind === 'auth' ? ' Fix the password in Integrations; the login is tested again every 30 minutes (more often could lock the mailbox).'
@@ -141,7 +160,9 @@ function sendingRow(now) {
     return { ...row, state: 'paused', reason: `Mailbox connection lost: ${mp.error}${how}`, next: mp.paused ? mp.until : iso(now), nextLabel: 'Tests the connection',
       fix: mp.kind === 'auth' ? { href: '#/integrations', text: 'Check the mailbox' } : null };
   }
-  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'");
+  const approved = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro' AND (send_after IS NULL OR send_after <= :now)", { now: iso(now) });
+  const held = count("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro' AND send_after > :now", { now: iso(now) });
+  const heldWords = held ? ` ${plural(held, 'new email')} ${held === 1 ? 'is' : 'are'} held back by the email checker${bg.careful ? ' (careful mode needs an address confirmed on their website today)' : ' (a DNS hiccup)'} and tried again later.` : '';
   const hours = `Sending hours are ${plan.windowStart}–${plan.windowEnd} in ${row.window.city}, while your recipients are at work.`;
   // Follow-ups have their own daily limit and go out between the new emails.
   const fq = followupQuota(now);
@@ -158,11 +179,11 @@ function sendingRow(now) {
       const end = `${String(Math.floor(until / 60) % 24).padStart(2, '0')}:${String(until % 60).padStart(2, '0')}`;
       return { ...row, state: 'active', reason: `Catching up: ${plural(plan.limit - plan.sent, 'new email')} for ${plan.dayLabel} missed ${plan.limit - plan.sent === 1 ? 'its' : 'their'} time (connection drop or the app was closed), so ${plan.limit - plan.sent === 1 ? 'it goes' : 'they go'} out a few minutes apart until ${end} in ${row.window.city}.`, next: iso(now), nextLabel: 'Next email' };
     }
-    return { ...row, state: 'waiting', reason: `Outside sending hours. ${hours}${approved ? ` ${plural(approved, 'new email')} ready to go.` : ' No new email is approved yet.'}${fuWords}`, next: iso(nextWindowStart(now)), nextLabel: 'Sending starts' };
+    return { ...row, state: 'waiting', reason: `Outside sending hours. ${hours}${approved ? ` ${plural(approved, 'new email')} ready to go.` : ' No new email is approved yet.'}${heldWords}${fuWords}`, next: iso(nextWindowStart(now)), nextLabel: 'Sending starts' };
   }
   if (!approved) {
-    if (fuGoing) return { ...row, state: 'active', reason: `No new email is approved yet; autopilot writes more within the hour.${fuWords}`, next: iso(now), nextLabel: 'Next follow-up' };
-    return { ...row, state: 'waiting', reason: `Inside sending hours, but no email is approved yet. Autopilot writes more within the hour.${fuWords}` };
+    if (fuGoing) return { ...row, state: 'active', reason: `No new email is approved yet; autopilot writes more within the hour.${heldWords}${fuWords}`, next: iso(now), nextLabel: 'Next follow-up' };
+    return { ...row, state: 'waiting', reason: `Inside sending hours, but no email is approved yet. Autopilot writes more within the hour.${heldWords}${fuWords}` };
   }
   const sp = segmentPlan(now);
   if (sp.enabled) {
@@ -175,7 +196,7 @@ function sendingRow(now) {
   }
   const slot = plan.slots[Math.max(plan.sent, plan.due)];
   const at = slot ? new Date(ds.getTime() + slot.atMin * MIN) : now;
-  return { ...row, state: 'active', reason: `Sending at random, human-like times (${getNum('min_minutes_between_sends')}–${getNum('max_minutes_between_sends')} min apart, with breaks). ${plan.sent} of ${plan.limit} new emails sent${sp.enabled ? ` (${splitWords(sp)}, taking turns)` : ''}.${fuWords}`,
+  return { ...row, state: 'active', reason: `Sending at random, human-like times (${getNum('min_minutes_between_sends')}–${getNum('max_minutes_between_sends')} min apart, with breaks). ${plan.sent} of ${plan.limit} new emails sent${sp.enabled ? ` (${splitWords(sp)}, taking turns)` : ''}.${heldWords}${fuWords}`,
     next: iso(at > now ? at : now), nextLabel: 'Next email' };
 }
 

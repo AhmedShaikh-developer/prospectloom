@@ -2,6 +2,15 @@
 import { STATUS, CONTACTED_STATUSES, TERMINAL_STATUSES, PROVIDER_EVIDENCE } from './constants.js';
 import { isValidUrl, emailDomain, rootDomain } from './normalize.js';
 import { assessEmail, isAcceptedEvidence, looksGuessed } from './emailRules.js';
+import { addressIssue } from './emailQuality.js';
+
+// Why an email domain cannot receive mail (companies.mx_state, set by the email checker).
+const MX_FAIL = {
+  no_mx: 'No MX record — domain cannot receive mail',
+  null_mx: 'The domain says it accepts no email',
+  mx_dead: 'Its mail server no longer exists (a closed email account)',
+  domain_gone: 'The email domain no longer exists',
+};
 
 const DAY = 86_400_000;
 const isBlank = (v) => v === null || v === undefined || String(v).trim() === '';
@@ -76,6 +85,8 @@ export function evaluate(company, ctx = {}) {
   add('email_evidence', 'Accepted evidence type', provider || isAcceptedEvidence(company.email_evidence_type),
     company.email_evidence_type ? `evidence: ${company.email_evidence_type}${PROVIDER_EVIDENCE.has(company.email_evidence_type) && !provider ? ' — turn on “Email addresses from Clay/Apollo/CSV” in Settings to use it' : ''}` : '');
   add('email_role', 'Suitable inbox (not support/privacy/billing)', assessment ? !assessment.blocked : false, assessment?.reason || '');
+  const issue = email ? addressIssue(email, company.domain) : null;
+  add('email_quality', 'Address looks right (no typo, not a throwaway email service)', !!email && !issue, issue?.reason || '');
   add('email_not_guessed', 'Not a guessed address', !(email && (company.email_evidence_type === 'pattern_guess' || (!provider && looksGuessed(email, company.dm_name, company.email_source_url)))));
   add('email_confirmed', 'Email confirmed at its source',
     provider || company.email_source_confirmed === 1 || company.email_manual_confirmed === 1,
@@ -83,7 +94,7 @@ export function evaluate(company, ctx = {}) {
   add('email_purpose', 'Contact purpose recorded', !isBlank(company.email_purpose) && !isBlank(company.email_contact_type));
   add('email_fresh', `Email checked within ${emailRecheckDays} days`, ageDays(company.email_checked_at, now) <= emailRecheckDays);
   add('mx', 'Email domain accepts mail (MX record)', company.mx_valid === 1,
-    company.mx_valid === 0 ? 'No MX record — domain cannot receive mail' : company.mx_valid == null ? 'MX not checked yet' : '');
+    company.mx_valid === 0 ? (MX_FAIL[company.mx_state] || MX_FAIL.no_mx) : company.mx_valid == null ? 'MX not checked yet' : (company.mx_provider ? `email by ${company.mx_provider}` : ''));
   add('dedup', `Dedup & suppression checked within ${dedupRecheckDays} days`, ageDays(company.dedup_checked_at, now) <= dedupRecheckDays);
   const hardConflicts = conflicts.filter((c) => c.hard);
   add('no_conflicts', 'No duplicate / suppression / prior-contact conflicts', hardConflicts.length === 0,

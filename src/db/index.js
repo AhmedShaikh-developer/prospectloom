@@ -37,11 +37,16 @@ export function getDb() {
 const COLUMN_MIGRATIONS = {
   companies: { dm_verified: 'INTEGER NOT NULL DEFAULT 0', scan_facts: 'TEXT', mail_auth: 'TEXT', site_status: 'TEXT', next_screen_at: 'TEXT', hunter_checked_at: 'TEXT',
     // website audit (JSON findings), gap keys for filtering, map-listing email, out-of-office pause, social page of a business without a website
-    audit: 'TEXT', audit_at: 'TEXT', gaps: 'TEXT', gap_score: 'INTEGER', listing_email: 'TEXT', followup_after: 'TEXT', social_url: 'TEXT' },
-  // writer: template | ai | human · ai_attempts/ai_error: AI writing retries · send_after/reply_ref/refs: answers to replies
-  messages: { writer: 'TEXT', ai_attempts: 'INTEGER NOT NULL DEFAULT 0', ai_error: 'TEXT', send_after: 'TEXT', reply_ref: 'INTEGER', refs: 'TEXT' },
-  // answer_state: queued | review | sent | handoff | skipped · ooo_until: return date read from an out-of-office reply
-  replies: { answer_state: 'TEXT', answer_note: 'TEXT', ooo_until: 'TEXT' },
+    audit: 'TEXT', audit_at: 'TEXT', gaps: 'TEXT', gap_score: 'INTEGER', listing_email: 'TEXT', followup_after: 'TEXT', social_url: 'TEXT',
+    // email checker: mail server state (ok | no_mx | null_mx | mx_dead | domain_gone | unknown) and who runs their email
+    mx_state: 'TEXT', mx_provider: 'TEXT' },
+  // writer: template | ai | human · ai_attempts/ai_error: AI writing retries · send_after: not before (answers to replies,
+  // and emails the email checker holds back) · reply_ref/refs: answers to replies
+  // bounce_type: hard | soft | forward | blocked (only hard and blocked count against your domain) · check_fails: checker could not finish
+  messages: { writer: 'TEXT', ai_attempts: 'INTEGER NOT NULL DEFAULT 0', ai_error: 'TEXT', send_after: 'TEXT', reply_ref: 'INTEGER', refs: 'TEXT',
+    bounce_type: 'TEXT', check_fails: 'INTEGER NOT NULL DEFAULT 0' },
+  // answer_state: queued | review | sent | handoff | skipped · ooo_until: return date read from an out-of-office reply · bounce_type: see messages
+  replies: { answer_state: 'TEXT', answer_note: 'TEXT', ooo_until: 'TEXT', bounce_type: 'TEXT' },
 };
 function migrate(d) {
   for (const [table, cols] of Object.entries(COLUMN_MIGRATIONS)) {

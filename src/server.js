@@ -13,6 +13,7 @@ import { unsubscribeByToken } from './services/outreach.js';
 import { getSetting } from './lib/settings.js';
 import { startScheduler } from './services/scheduler.js';
 import { recoverJobs } from './services/jobs.js';
+import { backfillBounceTypes } from './services/replies.js';
 import { authRouter } from './routes/auth.js';
 import * as auth from './services/auth.js';
 
@@ -98,7 +99,8 @@ app.use('/api', api);
 app.use(express.static(PUBLIC_DIR, { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 app.get('*', (req, res) => res.sendFile(path.join(ROOT, 'public', 'index.html')));
 
-for (const p of allPaths()) withWorkspace(p, () => { recoverJobs(); upgradeDefaultTemplates(); });
+// Bounces recorded before bounce types existed are read again (only real bounces count against your domain).
+for (const p of allPaths()) withWorkspace(p, () => { recoverJobs(); upgradeDefaultTemplates(); backfillBounceTypes(); });
 app.listen(config.port, config.host, () => {
   console.log(`ProspectLoom → http://${config.host}:${config.port}${config.testMode ? '  [TEST MODE]' : ''}`);
   if (config.schedulerEnabled) startScheduler();

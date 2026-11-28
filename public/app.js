@@ -29,6 +29,14 @@ const noSite = (d) => /\.no-website\.invalid$/.test(String(d || ''));
 const domLabel = (c) => (noSite(c.domain) ? 'no website' : c.domain);
 const gapTags = (gaps, max = 3) => String(gaps || '').split(',').filter(Boolean).slice(0, max).map((g) => `<span class="tag gap">${esc(META.gapLabels?.[g] || g)}</span>`).join(' ');
 const parseJson = (v) => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+// What a bounce message said happened. Only "address gone" and "refused as spam" count against your domain.
+const BOUNCE_LABEL = {
+  hard: 'Address or domain does not exist · counted',
+  blocked: 'Refused as spam or for policy · counted',
+  soft: 'Temporary (mailbox full, server busy) · not counted',
+  forward: 'Delivered, their forwarding failed · not counted',
+  delay: 'Only a delay warning · not counted',
+};
 const badge = (v, label) => `<span class="badge b-${esc(v)}" data-testid="badge">${esc(label ?? META?.statuses?.[v] ?? v ?? '—')}</span>`;
 const link = (url, text) => (url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text || url)}</a>` : '<span class="muted">—</span>');
 const n = (v) => Number(v || 0).toLocaleString();
@@ -229,7 +237,14 @@ function sendPlanStrip(t) {
   const fq = t.followups;
   const fu = fq ? `<div class="small-t" data-testid="followup-status">${fq.limit > 0 ? `Follow-ups, separate from the ${p.limit}: <strong>${fq.sent} of up to ${fq.limit}</strong> today${fq.waiting ? ` · ${fq.waiting} waiting` : ''}` : 'Follow-ups are off (their daily limit is 0)'} · answers to replies are not limited here</div>` : '';
   const split = sp?.enabled ? `<div class="small-t" data-testid="split-status">Shared today: <strong>B2B ${sp.b2b.sent} of ${sp.b2b.quota}</strong> · <strong>B2C ${sp.b2c.sent} of ${sp.b2c.quota}</strong>, taking turns${sp.shifted ? ` · no ${side(sp.shifted)} lead is ready, so ${side(sp.shifted === 'b2c' ? 'b2b' : 'b2c')} takes its place` : ''}</div>` : '';
+  const g = t.guard;
+  const guard = g?.mode === 'stopped'
+    ? `<div class="alert sev-high small-t" data-testid="guard-status">${ic('alert')}<div class="grow"><strong>Sending stopped to protect your domain</strong>: ${g.why === 'spam' ? `${g.week.blocked} mail servers refused our emails as spam this week` : `${g.week.bounced} of ${g.week.sent} new emails this week really bounced (${g.week.rate}%)`}. ${g.resumes ? `Starts again in careful mode around ${esc(fmtDate(g.resumes))} if nothing more bounces.` : ''}</div></div>`
+    : g?.mode === 'careful'
+      ? `<div class="alert sev-medium small-t" data-testid="guard-status">${ic('shield')}<div class="grow"><strong>Careful mode</strong>: ${g.bounced} of the ${g.window === '7 days' ? `${g.sent} new emails of the last 7 days` : g.window} really bounced (${g.rate}%, over ${g.limit}%). Today at most ${g.carefulDaily} new emails, each only to an address confirmed on their website just before sending. Back to ${w?.plannedLimit ?? p.limit}/day once it is under ${g.limit}%.</div></div>`
+      : '';
   return `<div class="plan-strip" data-testid="send-plan">
+    ${guard}
     <div class="small-t"><strong>Sending day ${esc(p.dayLabel || '')} (${esc(p.timezone)}): ${p.limit} new emails at ${p.spread ? 'random times' : 'the window start'}, ${p.windowStart}–${p.windowEnd}</strong> · ${p.sent} of ${p.limit} sent${p.next ? ` · next ≈ <strong>${p.next}</strong>` : ''}</div>
     ${split}${fu}
     <div class="hint small-t">The daily limit follows your recipients' day; your dashboard days follow your own clock.</div>
@@ -424,8 +439,11 @@ async function renderDashboard() {
   }).join('');
 
   const bounce = ov.bounce;
-  const bounceColor = bounce.rate >= 5 ? 'var(--st-critical)' : bounce.rate >= 2 ? 'var(--st-warning)' : 'var(--st-good)';
-  const bounceLabel = bounce.rate >= 5 ? 'Too high — sending paused' : bounce.rate >= 2 ? 'Watch closely' : 'Healthy';
+  const bLimit = bounce.limit || 5;
+  const bounceColor = bounce.mode !== 'normal' || bounce.rate > bLimit ? 'var(--st-critical)' : bounce.rate >= 2 ? 'var(--st-warning)' : 'var(--st-good)';
+  const bounceLabel = bounce.mode === 'stopped' ? 'Sending stopped' : bounce.mode === 'careful' ? 'Careful mode' : bounce.rate >= 2 ? 'Watch closely' : 'Healthy';
+  const chk = ov.checker || {};
+  const checkerLine = `<div class="hint small-t" data-testid="checker-status" style="margin-top:6px">Email checker: ${chk.caught ? `<strong>${n(chk.caught)}</strong> address${chk.caught === 1 ? '' : 'es'} that would bounce caught before sending this week` : 'nothing caught this week'}${chk.last ? ` · last check of all ready leads ${esc(since(chk.last.at))} (${n(chk.last.dead)} dead mail server${chk.last.dead === 1 ? '' : 's'})` : ''}</div>`;
   const rampIdx = ov.ramp.findIndex((r, i) => i > 0 && r.limit > ov.ramp[i - 1].limit);
   const funnelRows = [['Emails sent', f.sent], ['Bounced', f.bounced], ['Replies', f.replies], ['Positive', f.positive], ['Meetings / calls', f.meetings], ['Proposals', f.proposals], ['Won', f.won]];
   const fmax = Math.max(1, ...funnelRows.map((x) => x[1]));
@@ -472,9 +490,9 @@ async function renderDashboard() {
       <div class="card reveal span-12" data-testid="lead-sources"><div class="card-head"><h2>${ic('pin')}Lead sources</h2><div class="row"><a href="#/performance" class="small-t">Compare results →</a><a href="#/integrations" class="small-t">Manage integrations →</a></div></div>
         <div class="sources">${sourcesHtml}</div></div>
 
-      <div class="card reveal span-4" data-testid="deliverability"><div class="card-head"><h2>${ic('shield')}Deliverability</h2>${badge(bounce.rate >= 5 ? 'bad' : bounce.rate >= 2 ? 'warn' : 'ok', bounceLabel)}</div>
-        ${chart({ type: 'gauge', value: Math.min(bounce.rate, 10), max: 10, color: bounceColor }, { height: 132, label: `Bounce rate ${bounce.rate}% of the last 7 days` })}
-        <div style="text-align:center;margin-top:-34px"><span class="big-num" style="font-size:30px">${bounce.rate}%</span><div class="hint small-t">bounce rate · ${n(bounce.sent)} sent in 7 days · pauses above 5%</div></div>
+      <div class="card reveal span-4" data-testid="deliverability"><div class="card-head"><h2>${ic('shield')}Deliverability</h2>${badge(bounce.mode !== 'normal' || bounce.rate > bLimit ? 'bad' : bounce.rate >= 2 ? 'warn' : 'ok', bounceLabel)}</div>
+        ${chart({ type: 'gauge', value: Math.min(bounce.rate, 10), max: 10, color: bounceColor }, { height: 132, label: `Real bounce rate ${bounce.rate}% (${bounce.window || 'last 7 days'})` })}
+        <div style="text-align:center;margin-top:-34px"><span class="big-num" style="font-size:30px">${bounce.rate}%</span><div class="hint small-t" data-testid="bounce-hint">real bounces · ${n(bounce.bounced)} of ${n(bounce.sent)} new emails (${esc(bounce.window || '7 days')}) · careful mode above ${bLimit}%${bounce.notCounted ? ` · ${n(bounce.notCounted)} not counted (temporary or forwarding)` : ''}</div>${checkerLine}</div>
         <div class="row mt" id="auth-chips" style="justify-content:center;gap:6px"></div></div>
       <div class="card reveal span-4" data-testid="warmup-card"><div class="card-head"><h2>${ic('trend')}Warm-up ramp</h2><a href="#/settings?tab=schedule" class="small-t">Change →</a></div>
         ${chart({ type: 'line', step: true, labels: ov.ramp.map((r) => r.date), xFormat: 'date', series: [{ label: 'Daily limit', values: ov.ramp.map((r) => r.limit), color: 'var(--brand)' }], marker: 0, markerLabel: 'today', annotations: rampIdx > 0 ? [{ i: rampIdx, v: ov.ramp[rampIdx].limit, text: `${ov.ramp[rampIdx].limit}/day` }] : [], unit: '/day' }, { height: 188, label: 'Daily sending limit over the next 10 weeks' })}
@@ -1166,7 +1184,7 @@ async function renderReplies({ params }) {
     <div class="card"><div class="card-head"><h2>Inbox</h2><span class="hint">${list.length} message(s)${others ? ` · <a href="#/replies?other=1" data-testid="show-other">${others} other mail not related to your outreach (welcome emails, codes, newsletters) — show</a>` : params.other === '1' ? ' · <a href="#/replies">hide other mail</a>' : ''}</span></div><div class="table-wrap"><table data-testid="replies-table"><thead><tr><th>From</th><th>Message</th><th>Class</th><th>Done</th><th></th></tr></thead>
       <tbody>${list.map((r) => `<tr data-testid="reply-row" data-class="${r.classification}" data-id="${r.id}"><td style="min-width:180px">${r.company_id ? `<a href="#/company/${r.company_id}" class="cell-title">${esc(r.company_name)}</a>` : '<span class="muted">Unmatched</span>'}<div class="cell-sub">${esc(r.from_email)}</div><div class="cell-sub">${fmtDate(r.received_at)}</div></td>
         <td><div class="cell-title" style="margin-bottom:6px">${esc(r.subject)}</div><div class="msg-body">${esc(r.snippet)}</div>${answerHtml(r)}</td>
-        <td>${badge(r.classification)}<select class="small-t recls" data-id="${r.id}" style="margin-top:6px;width:auto">${clsOpts(r.classification)}</select></td>
+        <td>${badge(r.classification)}${r.classification === 'bounce' && r.bounce_type ? `<div class="cell-sub" data-testid="bounce-type" data-type="${esc(r.bounce_type)}" style="margin-top:4px">${esc(BOUNCE_LABEL[r.bounce_type] || r.bounce_type)}</div>` : ''}<select class="small-t recls" data-id="${r.id}" style="margin-top:6px;width:auto">${clsOpts(r.classification)}</select></td>
         <td><input type="checkbox" class="handled" data-id="${r.id}" ${r.handled ? 'checked' : ''}></td>
         <td class="num"><button class="small suggest" data-id="${r.id}">Suggested reply</button></td></tr>`).join('') || `<tr><td colspan="5">${empty('No replies yet', ' — they appear here after each mailbox sync.')}</td></tr>`}</tbody></table></div></div>
     <div class="card"><div class="card-head"><h2>Sales pipeline</h2><span class="hint">Local only — nothing is created in HubSpot automatically · Revenue $${n(d.funnel.revenue)}</span></div>
@@ -1342,8 +1360,11 @@ async function renderSettings({ params = {} } = {}) {
       ${f('send_timezone', 'Send in this timezone (your recipients’)', { type: 'select', options: Object.fromEntries(TIMEZONES) })}</div>
       ${f('report_timezone', 'Your timezone — dashboard days start at your midnight (empty = this computer’s)', { type: 'select', options: Object.fromEntries(TIMEZONES) })}
       ${f('allow_provider_emails', 'Also email addresses that come from Clay, Apollo or your CSV files (the email must be on the company’s own domain; mailboxes are not validated, so bounces are watched)', { type: 'checkbox' })}
-      ${f('bounce_guard_enabled', 'Pause automatic sending if more than 5% of the last 7 days’ emails bounce (protects your domain)', { type: 'checkbox' })}
       ${f('watch_leads_folder', 'Import new CSV files from the “leads csv” folder automatically', { type: 'checkbox' })}</div>
+      <div class="card" data-testid="checker-settings"><h2>${ic('shield')}Email checker &amp; bounce protection</h2><p class="sub" style="margin:-6px 0 14px">Before every new email and follow-up it checks the address for typos and throwaway services, and that their mail server still exists (a closed Microsoft 365 or Google account leaves a dead one behind). New emails are also confirmed on their own website again when last seen there a while ago. Addresses that would bounce are never sent; the lead goes back to research to find another. Only real bounces count below: an address or domain that does not exist, or a refusal as spam. Temporary problems and forwarding failures after delivery do not.</p>
+      ${f('bounce_guard_enabled', 'Protect your domain: careful mode above the bounce limit, a full stop above twice that (or after 2 spam refusals in a week)', { type: 'checkbox' })}
+      <div class="grid g3">${f('bounce_guard_percent', 'Bounce limit (% of new emails, last 7 days)', { type: 'number' })}${f('bounce_careful_daily', 'New emails per day in careful mode', { type: 'number' })}${f('email_presend_recheck_days', 'Confirm the address on their website again when last seen more than (days) ago', { type: 'number' })}</div>
+      <div class="row" style="gap:10px;align-items:center"><button type="button" id="run-mailcheck" data-testid="run-mailcheck">${ic('sync')}Check all ready leads now</button><span class="hint small-t" id="mailcheck-res" data-testid="mailcheck-res"></span></div></div>
       <div class="card" data-testid="volume-settings"><h2>Volume, timing &amp; warm-up</h2><p class="sub" style="margin:-6px 0 14px">Each day's emails go out at random times across the window — a few minutes apart, then a longer break, like a person working through a list. A 6-hour window (e.g. 9–15) is recommended.</p>
       <div class="grid g3">${f('daily_send_limit', 'New emails per day (warm-up starting level; follow-ups and answers are separate)', { type: 'number' })}${f('send_days', 'Send days (0=Sun … 6=Sat)')}
       ${f('send_window_start', 'Send window start (hour)', { type: 'number' })}${f('send_window_end', 'Send window end (hour)', { type: 'number' })}${f('send_catchup_minutes', 'Catch-up after the window (minutes): emails that missed their time still go out', { type: 'number' })}${f('reserve_target_days', 'Reserve target (days)', { type: 'number' })}
@@ -1417,6 +1438,17 @@ async function renderSettings({ params = {} } = {}) {
   };
   ['segment_split_enabled', 'segment_b2c_percent', 'daily_send_limit'].forEach((k) => $(`[name="${k}"]`)?.addEventListener('input', splitPreview));
   splitPreview();
+  // Email checker: last check of every ready lead, and a button to run it now (in the background).
+  const mcRes = $('#mailcheck-res');
+  const showMc = (s) => {
+    if (!mcRes || !s) return;
+    mcRes.textContent = s.running ? `Checking now: ${s.running.message || 'starting'}`
+      : s.last ? `Last check ${since(s.last.at)}: ${s.last.summary}` : 'Not run yet: it runs by itself once a week while autopilot is on.';
+  };
+  GET('/mailcheck').then(showMc).catch(() => {});
+  $('#run-mailcheck')?.addEventListener('click', (e) => act(e.currentTarget, () => POST('/mailcheck/run'),
+    (r) => (r.already ? 'The email checker is already running: see the activity panel' : 'Checking every ready lead in the background: see the activity panel'))
+    .then(() => GET('/mailcheck').then(showMc).catch(() => {})));
   wireIntegrations();
   wireSecurity(params);
 }

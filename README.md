@@ -27,7 +27,8 @@ find leads → research their website → one personal email per lead → send a
   - an automatic warm-up (10/day for 14 days, then up to 40);
   - optionally, each day's new emails shared between B2B and B2C leads (e.g. 15 a day: 8 and 7, taking turns);
   - follow-ups on their own daily limit, so they never take the place of new emails (answers to replies are separate too);
-  - a bounce guard, and opt-outs that are always honoured.
+  - an **email checker** that stops addresses that would bounce before anything is sent (typos, closed mail accounts, throwaway services, addresses no longer on their website);
+  - a bounce guard that counts only real bounces and slows down (careful mode) before it stops, and opt-outs that are always honoured.
 - **Source performance:** every lead remembers where it came from, and the Performance page compares reply, interest and bounce rates per platform. You can see which source deserves more effort.
 - **Accounts:** sign-in with two-factor authentication. Every account gets its own private workspace. Dark and light themes are included.
 
@@ -137,7 +138,7 @@ Every company's own website is read (up to 10 pages, robots.txt respected): what
 ## Daily workflow
 
 1. **Research** runs automatically every 5 minutes while the engine is on:
-   - It scans each website, finds the published email (retrying DNS and network hiccups) and checks MX, SPF and DMARC.
+   - It scans each website, finds the published email (retrying DNS and network hiccups) and checks the mail server, SPF and DMARC.
    - It runs dedup and suppression, picks the offer (A, B or C), and picks an opener from a real fact on the site, with its source URL.
 2. **Autopilot** (once a day plus an hourly top-up) writes one email per READY lead with Groq, using only verified facts.
    - A quality gate rejects placeholders, links, hype and invented numbers, and falls back to your template.
@@ -145,9 +146,15 @@ Every company's own website is read (up to 10 pages, robots.txt respected): what
    - **Warm-up** (Settings → Autopilot & schedule → Volume, timing & warm-up): 10/day for the first 14 days after your first email, then +5 every 7 days up to 40/day. If more than 3% bounce, it drops back to the starting level. The dashboard shows every planned send time and the warm-up day.
    - **The daily limit is for new emails only.** Follow-ups have their own limit (Follow-ups per day, default 10) and go out between the new emails, a random few minutes after the last one, inside the send window. Answers to replies are not counted in either.
    - **B2B and B2C** (same settings tab, off by default): share each day's new emails between B2B leads (offers A and B) and B2C leads (offer C, local businesses). At 50%, 15 a day is 8 B2B + 7 B2C one day and 7 + 8 the next. Autopilot writes each side its own share and the two take turns through the day. If one side has no ready lead left, the other takes its place that day.
-   - Each email is re-checked right before sending.
-   - **Bounce guard**: automatic sending pauses if more than 5% of the last 7 days' emails bounced (once at least 20 were sent).
-3. **Replies & pipeline**: the mailbox syncs every 10 minutes. Opt-outs and bounces are suppressed permanently.
+   - Each email is re-checked right before sending, including by the **email checker** (below).
+   - **Bounce guard** (Settings → Autopilot & schedule → Email checker & bounce protection). Only real bounces count: an address or domain that does not exist, or a refusal as spam. A temporary problem (mailbox full, server busy), a forwarding failure inside the recipient's company and a delay warning do not. Above the limit (default 5% of the last 7 days, or of the last 30 new emails in a quiet week, once 20+ went out) it switches to **careful mode**: at most 5 new emails a day, each only to an address confirmed on their own website just before sending, so the rate can recover; follow-ups carry on. Above twice the limit, or after 2 refusals as spam in a week, it **stops** until that is out of the last 7 days, then starts again in careful mode. The dashboard says which mode it is in and why.
+3. **Email checker** (no paid service, nothing is sent to test an address). Right before every new email and follow-up, during research, and once a week over every ready lead:
+   - **The address**: a typo in the inbox name (`infol@`, `inof@`, `contatc@`), a typo in a big provider (`gmial.com`, `hotmail.con`), or a throwaway email service (list: [disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains), public domain).
+   - **The mail server**: it must be listed for the domain *and still exist*. A closed Microsoft 365 or Google account leaves its mail server record behind, pointing at a server that is gone, and every email to it bounces. Domains that say they accept no email, and domains that no longer exist, are caught too. Who runs their email (Microsoft 365, Google, GoDaddy…) is shown on the lead.
+   - **Still on their website** (new emails): when the address was last seen on their site more than 30 days ago, the page is read again first.
+   - An address that would bounce is never sent: the email is cancelled with the reason ("Email check: …") and the lead goes back to research, which picks another address their site publishes. A DNS hiccup only holds the email for an hour (three in a row cancel it); without internet it simply waits.
+   - Checking whether one mailbox exists (an SMTP check) is not done: it needs an open port 25 and a server with a clean address, and home internet connections usually block or throttle it.
+4. **Replies & pipeline**: the mailbox syncs every 10 minutes. Opt-outs and real bounces are suppressed permanently; each bounce shows what happened and whether it counts.
 
 **Emails from Clay, Apollo or your CSVs** (Settings → Autopilot & schedule) are only used if you allow them. The address must be on the company's own domain, it's labeled "mailbox not validated", and the bounce guard watches it. With the setting off, research uses the address published on the company's website instead.
 
@@ -164,6 +171,7 @@ Email safety checks apply in both modes.
 | READY only when the research facts for the chosen mode (with source URLs) and all contact/dedup/compliance checks pass | `src/lib/qualification.js` |
 | Decision-makers from imports must be human-confirmed | `dm_verified` checkbox |
 | No guessed emails; support/privacy/billing/etc. inboxes rejected; email must be found on its source page (or attested by you) | `src/lib/emailRules.js`, `src/services/verification.js` |
+| No email to an address with a typo, a throwaway service, a mail server that no longer exists, or that left their website | `src/lib/emailQuality.js`, `src/lib/dns.js`, `src/services/mailcheck.js` |
 | Apollo/Clay/HubSpot emails are never treated as public-source confirmed | `src/services/companies.js` |
 | One intro per company, ever; Sent-folder history, HubSpot stage and existing conversations all block new intros | `src/services/suppression.js` |
 | Opt-outs and complaints are permanent | `src/lib/constants.js` |

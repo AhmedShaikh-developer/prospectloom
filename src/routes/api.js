@@ -28,6 +28,8 @@ import * as automation from '../services/automation.js';
 import * as performance from '../services/performance.js';
 import * as hunter from '../integrations/hunter.js';
 import * as responder from '../services/responder.js';
+import * as mailcheck from '../services/mailcheck.js';
+import { addressIssue } from '../lib/emailQuality.js';
 import { GAP_GROUPS, GAP_LABELS } from '../lib/audit.js';
 import { PRESETS } from '../lib/places.js';
 import { normalizeDomain as normDomain, emailDomain as emDomain } from '../lib/normalize.js';
@@ -76,6 +78,16 @@ api.get('/insights/overview', h(() => insights.overview()));
 api.get('/insights/daily', h((req) => insights.daily({ days: Math.min(90, Number(req.query.days) || 30) })));
 // What runs automatically, why it is waiting, and when it runs next (in your timezone)
 api.get('/automation', h(() => automation.automationStatus()));
+// Email checker: bounce guard state, what the checker caught, and a check of every ready lead
+api.get('/mailcheck', h(() => ({ ...mailcheck.checkerStatus(), guard: outreach.bounceGuard(), running: jobs.runningJob('mailcheck') })));
+api.post('/mailcheck/run', h(() => {
+  const running = jobs.runningJob('mailcheck');
+  if (running) return { jobId: running.id, already: true };
+  setSetting('mailcheck_started', new Date().toISOString());
+  const { id } = jobs.runJob('mailcheck', 'Email checker: checking every ready lead', {}, (ctx) => mailcheck.recheckLeads({ onProgress: ctx.progress }));
+  return { jobId: id };
+}));
+api.post('/mailcheck/address', h((req) => ({ issue: addressIssue(String(req.body?.email || ''), req.body?.domain) })));
 api.get('/performance', h(() => performance.report()));
 api.put('/performance/platform', h((req) => ({ labels: performance.setPlatform(String(req.body?.origin || ''), req.body?.platform) })));
 
@@ -440,6 +452,8 @@ api.get('/activity', h(() => q.all('SELECT a.*, c.name AS company_name FROM acti
 // ---------- Test-only hooks (APP_MODE=test) ----------
 if (config.testMode) {
   api.post('/test/inbound', h((req) => replies.processInbound(req.body)));
+  // Test DNS: make a domain's mail server answer a given state (ok | mx_dead | no_mx | null_mx | domain_gone | unknown)
+  api.post('/test/dns-mock', h((req) => { setSetting('dns_mock_overrides', JSON.stringify(req.body?.overrides || {})); return { ok: true }; }));
   api.get('/test/captured', h(() => mailer.captured));
   api.post('/test/send-tick', h(() => outreach.autoSendTick()));
   api.post('/test/send-cycle', h(() => outreach.sendCycle()));

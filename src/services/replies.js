@@ -37,6 +37,50 @@ export function classify({ from = '', subject = '', text = '', headers = '' }) {
   return 'neutral';
 }
 
+// ---------------------------------------------------------------- what a bounce message says happened
+// Read from its text and status codes. Only "hard" and "blocked" count against your domain (bounce guard).
+const B_DELAY = /(\(delay\)|delivery (has been |is )?delayed|delayed mail|message (is |has been )?delayed|this is a warning|warning: (message|delivery)|will (continue to |keep )?(retry|try)|still (being )?(retried|trying)|has not yet been delivered|not been delivered yet)/i;
+const B_FORWARD = /(could ?n['’o]?t be forwarded|cannot be forwarded|external forwarding|5\.7\.520|forwarding (is )?(not allowed|disabled|blocked|failed))/i;
+const B_HARD = /(\b5\.1\.\d{1,2}\b|\b5\.4\.(1|4|6|310|312)\b|\b5\.2\.1\b|user unknown|unknown user|no such (user|recipient|mailbox|address|account)|(mailbox|recipient|address|user|account) (is )?(unavailable|not found|does not exist|doesn['’]?t exist|unknown|invalid|disabled|inactive|deactivated|suspended|closed)|does not exist|doesn['’]t exist|invalid (recipient|address|mailbox)|recipient (address )?rejected|address rejected|host or domain name not found|domain (name )?not found|name service error|no mx\b|null mx|unrouteable|unable to route|no route to host|host not found|bad destination)/i;
+const B_DOMAIN = /(host or domain name not found|domain (name )?not found|name service error|no mx\b|null mx|\b5\.1\.(2|10)\b|\b5\.4\.4\b|unrouteable|unable to route|host not found|bad destination)/i;
+const B_BLOCKED = /(spam|blacklist|blocklist|block list|listed (at|in|on|by)|spamhaus|barracuda|reputation|\b5\.7\.(1|23|25|26|27|28|350|509|510|511|606|705|708|750)\b|policy (violation|reasons|rejection)|rejected for policy|content rejected|message (was )?(blocked|rejected) (due|because|by|as)|(sender|ip|client host)( address)?( \[[^\]]*\])? (is |was )?(blocked|rejected|listed)|dmarc|spf (check )?fail|not authori[sz]ed to send|unauthenticated)/i;
+const B_SOFT = /(mailbox (is )?full|over ?quota|quota exceeded|insufficient (system )?storage|\b5\.2\.2\b|\b4\.\d{1,2}\.\d{1,3}\b|\b4\d\d[ -]|temporar(y|ily)|try again later|too many (connections|messages|recipients)|maximum number of concurrent|rate limit|greylist|graylist|deferred|timed? ?out|connection (refused|timed out|reset))/i;
+
+export const BOUNCE_TYPES = {
+  hard: 'The address or its domain does not exist',
+  forward: 'Delivered, but their own forwarding rule failed (not counted against you)',
+  blocked: 'Their mail server refused our email (spam or policy filter)',
+  soft: 'Temporary problem: mailbox full or server busy (not counted against you)',
+  delay: 'Only a warning: delivery is delayed, the server keeps trying',
+};
+
+/** delay | forward | hard | blocked | soft — anything unclear is treated as hard (the safe side). */
+export function bounceType({ subject = '', text = '' } = {}) {
+  const t = `${subject}\n${text}`;
+  if (B_DELAY.test(t) && !/(permanent(ly)?|could not be delivered|wasn['’]t delivered|undeliverable|failed permanently|delivery (has )?failed)/i.test(t)) return 'delay';
+  if (B_FORWARD.test(t)) return 'forward';
+  if (B_HARD.test(t)) return 'hard';
+  if (B_BLOCKED.test(t)) return 'blocked';
+  if (B_SOFT.test(t)) return 'soft';
+  return 'hard';
+}
+/** The whole domain cannot receive email (as opposed to one mailbox). */
+export const domainBounce = (text) => B_DOMAIN.test(String(text || ''));
+
+/** Bounces recorded before bounce types existed: read the stored bounce text again (it does not change suppressions). */
+export function backfillBounceTypes() {
+  let n = 0;
+  for (const m of q.all("SELECT id FROM messages WHERE status = 'bounced' AND bounce_type IS NULL")) {
+    const r = q.get("SELECT id, subject, snippet FROM replies WHERE message_ref = :id AND classification = 'bounce' ORDER BY id DESC LIMIT 1", { id: m.id });
+    let kind = r ? bounceType({ subject: r.subject, text: r.snippet }) : 'hard';
+    if (kind === 'delay') kind = 'hard'; // it was recorded as a bounce: keep it counted
+    q.run('UPDATE messages SET bounce_type = :k WHERE id = :id', { k: kind, id: m.id });
+    if (r) q.run('UPDATE replies SET bounce_type = :k WHERE id = :id', { k: kind, id: r.id });
+    n++;
+  }
+  return n;
+}
+
 export function extractBouncedRecipient(text) {
   const t = String(text || '');
   const m = t.match(/Final-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i) || t.match(/Original-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i);
@@ -157,6 +201,7 @@ export function processInbound(msg) {
   let classification = classify({ from, subject: msg.subject, text: msg.text, headers: msg.headers });
   let target = null;
   let bouncedEmail = '';
+  const kind = classification === 'bounce' ? bounceType({ subject: msg.subject, text: msg.text }) : null;
   if (classification === 'bounce') {
     bouncedEmail = extractBouncedRecipient(msg.text);
     if (bouncedEmail) target = q.get("SELECT * FROM messages WHERE to_email = :e AND status = 'sent' ORDER BY sent_at DESC LIMIT 1", { e: bouncedEmail });
@@ -169,10 +214,10 @@ export function processInbound(msg) {
     && !relatedToOutreach({ from, date: msg.date, inReplyTo: msg.inReplyTo, references: msg.references, subject: msg.subject })) {
     classification = 'other'; // not about your outreach: kept, but not "waiting for you"
   }
-  const res = q.run(`INSERT INTO replies (company_id, message_ref, from_email, subject, snippet, classification, message_id, received_at, handled)
-    VALUES (:cid, :mref, :from, :subject, :snippet, :cls, :mid, :at, :handled)`, {
+  const res = q.run(`INSERT INTO replies (company_id, message_ref, from_email, subject, snippet, classification, message_id, received_at, handled, bounce_type)
+    VALUES (:cid, :mref, :from, :subject, :snippet, :cls, :mid, :at, :handled, :bt)`, {
     cid: companyId, mref: target?.id ?? null, from: from || msg.from, subject: msg.subject, snippet: latestText(msg.text).slice(0, 1200),
-    cls: classification, mid: messageId, at: msg.date || nowIso(), handled: ['auto_reply', 'other'].includes(classification) ? 1 : 0,
+    cls: classification, mid: messageId, at: msg.date || nowIso(), handled: ['auto_reply', 'other'].includes(classification) || kind === 'delay' ? 1 : 0, bt: kind,
   });
   const replyId = Number(res.lastInsertRowid);
   if (from && classification !== 'bounce') {
@@ -180,17 +225,32 @@ export function processInbound(msg) {
       folder: msg.folder || 'INBOX', uid: msg.uid ?? null, mid: messageId, e: from, d: emailDomain(from), s: msg.subject, date: msg.date || nowIso(),
     });
   }
-  if (!companyId) return { replyId, classification, matched: false };
+  if (!companyId) return { replyId, classification, matched: false, bounceType: kind };
 
   const now = nowIso();
   const cancelPending = (why) => q.run("UPDATE messages SET status = 'cancelled', status_reason = :why WHERE company_id = :cid AND status IN ('draft','approved')", { why, cid: companyId });
   switch (classification) {
-    case 'bounce':
-      q.run("UPDATE messages SET status = 'bounced', status_reason = 'Bounce received' WHERE id = :id", { id: target.id });
-      q.run("UPDATE companies SET status = 'BOUNCED', status_reason = :r, updated_at = :now WHERE id = :cid", { r: `Bounce for ${bouncedEmail || target.to_email}`, now, cid: companyId });
-      addSuppression({ kind: 'email', value: bouncedEmail || target.to_email, reason: 'bounce', source: 'imap' });
-      cancelPending('Address bounced');
+    case 'bounce': {
+      if (kind === 'delay') break; // a warning only: their server is still trying, nothing has failed
+      const email = bouncedEmail || target.to_email;
+      q.run("UPDATE messages SET status = 'bounced', status_reason = :r, bounce_type = :k WHERE id = :id", { r: `Bounce received: ${BOUNCE_TYPES[kind]}`, k: kind, id: target.id });
+      if (kind === 'hard' || kind === 'forward') {
+        // The address does not reach anyone: never email it again.
+        q.run("UPDATE companies SET status = 'BOUNCED', status_reason = :r, updated_at = :now WHERE id = :cid", { r: `Bounce for ${email}: ${BOUNCE_TYPES[kind]}`, now, cid: companyId });
+        addSuppression({ kind: 'email', value: email, reason: 'bounce', source: 'imap' });
+        cancelPending('Address bounced');
+        if (kind === 'hard' && domainBounce(msg.text)) markDomainDead(emailDomain(email), now);
+      } else if (kind === 'blocked') {
+        // Their server refused us (spam or policy): the address may be fine, but do not send it more for now.
+        q.run('UPDATE companies SET status_reason = :r, updated_at = :now WHERE id = :cid', { r: `Their mail server refused our email (spam or policy filter): ${email}`, now, cid: companyId });
+        cancelPending('Their mail server refused our last email (spam or policy filter)');
+        logActivity(companyId, 'deliverability_alert', { email, subject: msg.subject, note: 'A mail server refused our email as spam or for policy. Two of these in a week stop sending until it clears.' }, 'imap');
+      } else {
+        // soft: mailbox full or server busy. Nothing is suppressed; the address may well work later.
+        q.run('UPDATE companies SET status_reason = :r, updated_at = :now WHERE id = :cid', { r: `Temporary delivery problem for ${email} (mailbox full or server busy)`, now, cid: companyId });
+      }
       break;
+    }
     case 'opt_out':
       addSuppression({ kind: 'email', value: from, reason: 'opt_out', source: 'reply' });
       q.run("UPDATE companies SET status = 'DO_NOT_CONTACT', status_reason = 'Opt-out reply received', status_locked = 1, updated_at = :now WHERE id = :cid", { now, cid: companyId });
@@ -206,8 +266,18 @@ export function processInbound(msg) {
         q.run("INSERT INTO opportunities (company_id, stage, notes) VALUES (:cid, 'qualified_conversation', :n)", { cid: companyId, n: `Positive reply from ${from} on ${now.slice(0, 10)}` });
       }
   }
-  logActivity(companyId, `reply_${classification}`, { from, subject: msg.subject, replyId }, 'imap');
-  return { replyId, classification, matched: true, companyId };
+  logActivity(companyId, `reply_${classification}`, { from, subject: msg.subject, replyId, ...(kind ? { bounceType: kind } : {}) }, 'imap');
+  return { replyId, classification, matched: true, companyId, bounceType: kind };
+}
+
+/** A bounce said the whole domain cannot receive email: other leads with an address there wait too. */
+function markDomainDead(domain, now) {
+  if (!domain) return;
+  const rows = q.all(`SELECT id FROM companies WHERE status IN ('READY','HOLD_VERIFY','RESEARCHING') AND lower(contact_email) LIKE :pat`, { pat: `%@${domain.toLowerCase()}` });
+  for (const r of rows) {
+    q.run("UPDATE companies SET mx_valid = 0, mx_state = 'mx_dead', mx_checked_at = :now WHERE id = :id", { now, id: r.id });
+    reevaluate(r.id, 'bounce_domain');
+  }
 }
 
 /** Sync Sent + INBOX from Hostinger. Progress markers (last UID) are persisted. */

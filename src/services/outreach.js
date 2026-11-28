@@ -19,6 +19,7 @@ import { scanWebsite } from '../lib/siteScan.js';
 import { auditSite, auditNoWebsite } from '../lib/audit.js';
 import { saveAudit } from './verification.js';
 import { isNoWebsiteDomain } from '../integrations/osm.js';
+import { preSendCheck, applyCheck } from './mailcheck.js';
 
 export function render(template, vars) {
   return String(template).replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (_, k) => (vars[k] ?? '').toString());
@@ -240,6 +241,14 @@ export function sentToday(d = new Date(), kind = 'intro') {
  * 7 days' emails bounced (20+ sent), the limit falls back to the starting level until that improves.
  */
 export function warmupPlan(d = new Date()) {
+  const plan = rampPlan(d);
+  // The bounce guard's careful mode lowers today's limit (the ramp ahead stays as planned).
+  if (zonedClock(d).key !== zonedClock().key) return plan;
+  const g = bounceGuard();
+  return g.careful && plan.limit > g.carefulDaily ? { ...plan, limit: g.carefulDaily, careful: true, plannedLimit: plan.limit } : plan;
+}
+
+function rampPlan(d) {
   const base = Math.max(1, getNum('daily_send_limit'));
   if (!getBool('warmup_enabled')) return { enabled: false, limit: base, base };
   const first = getSetting('warmup_start_date') || q.get("SELECT MIN(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t;
@@ -272,7 +281,7 @@ export function followupQuota(d = new Date()) {
   const limit = Math.max(0, getNum('followup_daily_limit'));
   const sent = sentToday(d, 'follow_up');
   const waiting = q.get(`SELECT COUNT(*) AS n FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'follow_up'
-    AND (c.followup_after IS NULL OR c.followup_after <= :now)`, { now: d.toISOString() }).n;
+    AND (c.followup_after IS NULL OR c.followup_after <= :now) AND (m.send_after IS NULL OR m.send_after <= :now)`, { now: d.toISOString() }).n;
   return { limit, sent, remaining: Math.max(0, limit - sent), waiting };
 }
 
@@ -281,6 +290,8 @@ export function followupQuota(d = new Date()) {
 export const SEGMENTS = ['b2b', 'b2c'];
 const SEG_SQL = { b2b: "COALESCE(c.offer, '') != 'C'", b2c: "COALESCE(c.offer, '') = 'C'" };
 const SEG_CASE = "CASE WHEN COALESCE(c.offer, '') = 'C' THEN 'b2c' ELSE 'b2b' END";
+// Approved and not held back by the email checker (it holds an email after a DNS hiccup, or in careful mode).
+const SENDABLE = '(m.send_after IS NULL OR m.send_after <= :now)';
 
 /** B2C emails on day number `day` out of `limit` at `pct` percent. An uneven share alternates day by day
  *  (15 at 50% gives 7, 8, 7, 8 …), so over the weeks each side gets exactly its percentage. */
@@ -315,7 +326,7 @@ export function segmentPlan(d = new Date()) {
   const pct = Math.round(Math.min(100, Math.max(0, getNum('segment_b2c_percent'))));
   const b2c = b2cShare(limit, pct, dayNumber(d));
   const sent = countBySegment("m.status IN ('sent','bounced') AND m.kind = 'intro' AND m.sent_at >= :start", { start: zonedDayStart(d).toISOString() });
-  const approved = countBySegment("m.status = 'approved' AND m.kind = 'intro'");
+  const approved = countBySegment(`m.status = 'approved' AND m.kind = 'intro' AND ${SENDABLE}`, { now: d.toISOString() });
   const out = { enabled: true, limit, pct, shifted: null };
   for (const s of SEGMENTS) {
     const quota = s === 'b2c' ? b2c : limit - b2c;
@@ -338,8 +349,9 @@ export function segmentPlan(d = new Date()) {
  * share today, so B2B and B2C take turns through the day; a side whose share is sent waits for tomorrow.
  */
 export function nextToSend(d = new Date()) {
-  const pick = (where = '') => q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'intro' ${where}
-    ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`)?.id ?? null;
+  // An email the email checker held back (send_after) waits its turn; the next one goes first.
+  const pick = (where = '') => q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'intro'
+    AND (m.send_after IS NULL OR m.send_after <= :now) ${where} ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`, { now: d.toISOString() })?.id ?? null;
   const sp = segmentPlan(d);
   if (!sp.enabled) return pick();
   const open = SEGMENTS.filter((s) => sp[s].left > 0).sort((a, b) => sp[a].sent / sp[a].quota - sp[b].sent / sp[b].quota);
@@ -353,7 +365,8 @@ export function nextToSend(d = new Date()) {
 /** The next approved follow-up that is due (an out-of-office reply can push it back), oldest first. */
 export function nextFollowup(d = new Date()) {
   return q.get(`SELECT m.id FROM messages m JOIN companies c ON c.id = m.company_id WHERE m.status = 'approved' AND m.kind = 'follow_up'
-    AND (c.followup_after IS NULL OR c.followup_after <= :now) ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`, { now: d.toISOString() })?.id ?? null;
+    AND (c.followup_after IS NULL OR c.followup_after <= :now) AND (m.send_after IS NULL OR m.send_after <= :now)
+    ORDER BY m.approved_at ASC, m.id ASC LIMIT 1`, { now: d.toISOString() })?.id ?? null;
 }
 
 // ---------------------------------------------------------------- human-like send times
@@ -515,6 +528,15 @@ export async function sendOne(id, { actor = 'user' } = {}) {
     logActivity(m.company_id, 'send_blocked', el.reasons, actor);
     return { ok: false, reason: el.reasons.join('; ') };
   }
+  // Email checker: an address that would bounce is never sent (typo, dead mail server, gone from their site).
+  // In careful mode the scheduler sends new emails only to addresses confirmed on their website today.
+  if (!isReply) {
+    const check = await preSendCheck(m, { careful: actor === 'scheduler' && m.kind === 'intro' && bounceGuard().careful });
+    if (!check.ok) {
+      applyCheck(m, check, actor);
+      return { ok: false, reason: check.reason, checked: check.action, check: check.check };
+    }
+  }
   const from = `"${getSetting('sender_name')}" <${getSetting('sender_email')}>`;
   const text = isReply ? `${m.body}\n\n${signature()}${quoteOf(m.reply_ref)}` : `${m.body}\n\n${footer(m.unsubscribe_token)}`;
   const domain = (getSetting('sender_email').split('@')[1]) || 'localhost';
@@ -552,12 +574,64 @@ export async function sendOne(id, { actor = 'user' } = {}) {
   }
 }
 
-/** Bounce rate over the last 7 days. Automatic sending pauses above 5% (once 20+ were sent). */
-export function bounceGuard() {
-  const r = q.get(`SELECT COUNT(*) AS sent, COALESCE(SUM(status = 'bounced'), 0) AS bounced FROM messages
-    WHERE kind = 'intro' AND status IN ('sent','bounced') AND sent_at >= datetime('now', '-7 days')`);
-  const rate = r.sent ? r.bounced / r.sent : 0;
-  return { ...r, rate: Math.round(rate * 1000) / 10, paused: getBool('bounce_guard_enabled') && r.sent >= 20 && rate > 0.05 };
+// ---------------------------------------------------------------- bounce guard (protects your domain)
+const DAY_MS = 86400_000;
+// Only real bounces count: the address or domain does not exist (hard), or their server refused us as spam
+// (blocked). Temporary problems and forwarding failures after delivery do not. Older bounces have no type: hard.
+const COUNTED = "m.status = 'bounced' AND COALESCE(m.bounce_type, 'hard') IN ('hard','blocked')";
+const pct = (bad, sent) => (sent ? Math.round((bad / sent) * 1000) / 10 : 0);
+
+/**
+ * normal  — real bounces at or under the limit (bounce_guard_percent, 5%)
+ * careful — over the limit: at most bounce_careful_daily (5) new emails a day, each only to an address
+ *           confirmed on their own website that day, so the rate can recover; follow-ups carry on
+ * stopped — over twice the limit in the last 7 days, or 2+ refusals as spam in 7 days: nothing is sent
+ *           until that ages out of the 7 days (then careful mode first)
+ * The rate covers the last 7 days, or the last 30 new emails when fewer went out in 7 days (up to 30 days
+ * back), so a quiet week does not forget a bad one. It decides only once 20+ new emails are in it.
+ */
+export function bounceGuard(d = new Date()) {
+  const on = getBool('bounce_guard_enabled');
+  const limit = Math.max(0.5, getNum('bounce_guard_percent') || 5);
+  const carefulDaily = Math.max(1, getNum('bounce_careful_daily') || 5);
+  const now = d.toISOString();
+  const since7 = new Date(d.getTime() - 7 * DAY_MS).toISOString();
+  const cols = `COUNT(*) AS sent, COALESCE(SUM(${COUNTED}), 0) AS bad, COALESCE(SUM(m.status = 'bounced'), 0) AS anyb,
+    COALESCE(SUM(m.status = 'bounced' AND m.bounce_type = 'blocked'), 0) AS blocked`;
+  const intros = "m.kind = 'intro' AND m.status IN ('sent','bounced')";
+  const week = q.get(`SELECT ${cols} FROM messages m WHERE ${intros} AND m.sent_at >= :since7 AND m.sent_at <= :now`, { since7, now });
+  let s = week; let window = '7 days';
+  if (week.sent < 30) {
+    s = q.get(`SELECT ${cols} FROM (SELECT * FROM messages m WHERE ${intros} AND m.sent_at >= :since30 AND m.sent_at <= :now ORDER BY m.sent_at DESC LIMIT 30) m`,
+      { since30: new Date(d.getTime() - 30 * DAY_MS).toISOString(), now });
+    if (s.sent > week.sent) window = `last ${s.sent} new emails`;
+  }
+  const rate = pct(s.bad, s.sent);
+  const weekRate = pct(week.bad, week.sent);
+  const stopFor = (w) => w.blocked >= 2 ? 'spam' : w.sent >= 20 && pct(w.bad, w.sent) > limit * 2 ? 'rate' : null;
+  let mode = 'normal'; let why = null;
+  if (on) {
+    why = stopFor(week);
+    if (why) mode = 'stopped';
+    else if (s.sent >= 20 && rate > limit) mode = 'careful';
+  }
+  const out = {
+    enabled: on, mode, why, paused: mode === 'stopped', careful: mode === 'careful', limit, carefulDaily,
+    sent: s.sent, bounced: s.bad, rate, notCounted: s.anyb - s.bad, window,
+    week: { sent: week.sent, bounced: week.bad, blocked: week.blocked, rate: weekRate },
+    resumes: null,
+  };
+  if (mode === 'stopped') {
+    // When it starts again by itself (in careful mode) if nothing more bounces: as old emails leave the 7 days.
+    const rows = q.all(`SELECT m.sent_at, (${COUNTED}) AS bad, (m.status = 'bounced' AND m.bounce_type = 'blocked') AS blocked FROM messages m
+      WHERE ${intros} AND m.sent_at >= :since7 AND m.sent_at <= :now ORDER BY m.sent_at`, { since7, now });
+    const left = { sent: week.sent, bad: week.bad, blocked: week.blocked };
+    for (const r of rows) {
+      left.sent--; left.bad -= r.bad; left.blocked -= r.blocked;
+      if (!stopFor(left)) { out.resumes = new Date(new Date(r.sent_at).getTime() + 7 * DAY_MS + 60_000).toISOString(); break; }
+    }
+  }
+  return out;
 }
 
 const lastSentAt = () => q.get("SELECT MAX(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t;
@@ -820,10 +894,12 @@ export async function runAutopilot({ actor = 'autopilot', onProgress } = {}) {
   const aiOn = ai.isEnabled();
   // Today's room: the rest of the daily limit minus intros already approved. With the B2B/B2C split on,
   // each side fills its own share, and the two are written in turn.
+  // Emails the email checker is holding back do not take room: new ones may pass where they could not.
   const sp = segmentPlan();
+  const nowP = { now: nowIso() };
   const rooms = sp.enabled
-    ? (() => { const queued = countBySegment("m.status = 'approved' AND m.kind = 'intro'"); return SEGMENTS.map((s) => [s, Math.max(0, sp[s].left - queued[s])]); })()
-    : [[null, Math.max(0, quotaStatus().remaining - q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind = 'intro'").n)]];
+    ? (() => { const queued = countBySegment(`m.status = 'approved' AND m.kind = 'intro' AND ${SENDABLE}`, nowP); return SEGMENTS.map((s) => [s, Math.max(0, sp[s].left - queued[s])]); })()
+    : [[null, Math.max(0, quotaStatus().remaining - q.get(`SELECT COUNT(*) AS n FROM messages m WHERE m.status = 'approved' AND m.kind = 'intro' AND ${SENDABLE}`, nowP).n)]];
   // Drafts already waiting (written in Email studio, or not yet written by AI), then fill the rest of the room.
   const perSide = rooms.map(([seg, room]) => {
     if (!room) return { waiting: [], fresh: [] };

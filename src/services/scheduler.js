@@ -12,6 +12,7 @@ import { withWorkspace, currentDbPath, isPrimaryWorkspace } from '../db/index.js
 import { allPaths } from './workspaces.js';
 import { importFolder } from './discovery.js';
 import { trackJob } from './jobs.js';
+import { recheckLeads } from './mailcheck.js';
 
 const autopilotJob = () => trackJob('autopilot', "Autopilot: preparing today's emails", {}, (ctx) => runAutopilot({ onProgress: ctx.progress }).then((r) => ({ ...r,
   summary: `${r.held != null ? `${r.held} email(s) written and waiting for your approval` : `${r.approved} email(s) approved to send`} · ${r.aiWritten} written by AI${r.waitingForAi ? ` · ${r.waitingForAi} waiting for AI (retried hourly)` : ''}` })));
@@ -35,6 +36,7 @@ function aiUnreachable() {
 }
 
 const minutesSince = (iso) => (iso ? (Date.now() - new Date(iso).getTime()) / 60000 : Infinity);
+const lastMailcheck = () => { try { return JSON.parse(getSetting('mailcheck_last_run') || 'null')?.at || null; } catch { return null; } };
 
 /** One tick for every workspace (each account's pipeline runs independently). */
 export async function tick() {
@@ -85,6 +87,12 @@ async function tickWorkspace() {
   if (autopilot && !isBusy('daily') && minutesSince(getSetting('last_autopilot_topup')) >= (aiUnreachable() ? 10 : 60)) {
     setSetting('last_autopilot_topup', new Date().toISOString());
     guarded('autopilot', () => autopilotJob());
+  }
+  // Email checker: every ready lead's address and mail server, once a week (the first time right away).
+  // A run cut short by a restart starts again an hour later.
+  if ((autopilot || engineOn) && !isBusy('mailcheck') && minutesSince(lastMailcheck()) >= 7 * 24 * 60 && minutesSince(getSetting('mailcheck_started')) >= 60) {
+    setSetting('mailcheck_started', new Date().toISOString());
+    guarded('mailcheck', () => trackJob('mailcheck', 'Email checker: checking every ready lead', {}, (ctx) => recheckLeads({ onProgress: ctx.progress })));
   }
   // Auto-send approved messages, one per tick, respecting window/quota/spacing. After a mailbox error the
   // connection is tested again first (1, 2, 3, then every 5 minutes), so sending resumes on its own.

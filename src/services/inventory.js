@@ -107,7 +107,13 @@ export function blockers() {
   const pendingOps = q.get("SELECT COUNT(*) AS n FROM hubspot_ops WHERE status IN ('proposed','approved')").n;
   if (pendingOps) out.push({ severity: 'low', area: 'HubSpot', message: `${pendingOps} CRM write(s) awaiting approval — not synchronized yet`, link: '#/hubspot' });
   const bg = bounceGuard();
-  if (bg.paused) out.push({ severity: 'critical', area: 'Deliverability', message: `Automatic sending paused: ${bg.rate}% of the last 7 days' emails bounced (${bg.bounced}/${bg.sent}). Remove bad emails or turn off provider emails, then it resumes as the rate drops.`, link: '#/outreach' });
+  if (bg.paused) {
+    out.push({ severity: 'critical', area: 'Deliverability', message: bg.why === 'spam'
+      ? `Sending stopped: ${bg.week.blocked} mail servers refused our emails as spam or for policy this week. It starts again in careful mode once that is out of the last 7 days.`
+      : `Sending stopped: ${bg.week.bounced} of ${bg.week.sent} new emails this week really bounced (${bg.week.rate}%). It starts again in careful mode once that is out of the last 7 days.`, link: '#/replies' });
+  } else if (bg.careful) {
+    out.push({ severity: 'medium', area: 'Deliverability', message: `Careful mode: ${bg.rate}% of recent new emails really bounced (${bg.bounced}/${bg.sent}). Up to ${bg.carefulDaily} new emails a day, only to addresses confirmed on their website just before sending, until it is under ${bg.limit}%.`, link: '#/replies' });
+  }
   const unhandled = q.get("SELECT COUNT(*) AS n FROM replies WHERE handled = 0 AND classification IN ('positive','neutral','negative')").n;
   if (unhandled) out.push({ severity: 'high', area: 'Replies', message: `${unhandled} repl${unhandled === 1 ? 'y' : 'ies'} waiting for you`, link: '#/replies' });
   const blocked = q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'blocked'").n;
@@ -124,5 +130,5 @@ export function topMissing(evaluateFn, limit = 400) {
 }
 
 export function todayStatus() {
-  return { ...quotaStatus(), plan: sendPlan(), warmup: warmupPlan(), split: segmentPlan(), followups: followupQuota(), autoSend: getBool('auto_send_enabled') || getBool('autopilot_enabled'), autopilot: getBool('autopilot_enabled'), approved: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind != 'reply'").n, drafts: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind != 'reply'").n };
+  return { ...quotaStatus(), plan: sendPlan(), warmup: warmupPlan(), split: segmentPlan(), followups: followupQuota(), guard: bounceGuard(), autoSend: getBool('auto_send_enabled') || getBool('autopilot_enabled'), autopilot: getBool('autopilot_enabled'), approved: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'approved' AND kind != 'reply'").n, drafts: q.get("SELECT COUNT(*) AS n FROM messages WHERE status = 'draft' AND kind != 'reply'").n };
 }

@@ -3,6 +3,7 @@ import { q } from '../db/index.js';
 import { getSetting } from '../lib/settings.js';
 import { reportTimezone, parseTs } from '../lib/clock.js';
 import { warmupPlan, bounceGuard, sendPlan } from './outreach.js';
+import { checkerStatus } from './mailcheck.js';
 import { listSources } from './sources.js';
 import { report, platformOf } from './performance.js';
 
@@ -91,7 +92,7 @@ export function overview() {
   return {
     composition: { ...c, offline },
     sources, sourceStates: listSources(),
-    ramp, warmup: warmupPlan(), plan: sendPlan(), bounce: bounceGuard(), totals,
+    ramp, warmup: warmupPlan(), plan: sendPlan(), bounce: bounceGuard(), checker: checkerStatus(), totals,
     // Only replies to emails this app sent count toward the rate.
     replyRate: totals.sent ? Math.round((totals.repliesToSent / totals.sent) * 1000) / 10 : 0,
   };

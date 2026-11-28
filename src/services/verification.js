@@ -1,8 +1,9 @@
 // Phase 3/4/5 automated checks for a single company. Only records what it can prove.
 import { q, nowIso, today, logActivity } from '../db/index.js';
 import { scanWebsite, confirmEmailOnPage } from '../lib/siteScan.js';
-import { hasMx, mailAuth, domainState } from '../lib/dns.js';
+import { mailServer, mailAuth, domainState } from '../lib/dns.js';
 import { preferenceScore, assessEmail } from '../lib/emailRules.js';
+import { addressIssue } from '../lib/emailQuality.js';
 import { emailDomain } from '../lib/normalize.js';
 import { getCompany, reevaluate } from './companies.js';
 import { runDedup } from './suppression.js';
@@ -94,13 +95,20 @@ export async function verifyCompany(id, { scan = true, useHubspot = true } = {})
         }
         if (!c.us_presence && s.usAddress) { patch.us_presence = `US address: ${s.usAddress.text}`; patch.us_presence_url = s.usAddress.url; log.push(`US address found: ${s.usAddress.text}`); }
         const settings = { allowProviderEmails: getBool('allow_provider_emails') };
-        if ((!c.contact_email || !emailUsable(c, settings)) && !c.manual_application_url) {
-          const ranked = s.emails.map((e) => ({ ...e, score: preferenceScore(e.email, c.domain) })).filter((e) => e.score > 1).sort((a, b) => b.score - a.score);
+        // Look for another published address when the current one has a typo, or when the one research picked
+        // itself is no longer on their site (an address you entered by hand is left for you to fix).
+        const replaceable = c.contact_email && !c.email_manual_confirmed
+          && (addressIssue(c.contact_email, c.domain) || (c.email_source_confirmed === 0 && c.email_auto_selected === 1));
+        if ((!c.contact_email || !emailUsable(c, settings) || replaceable) && !c.manual_application_url) {
+          const ranked = s.emails.map((e) => ({ ...e, score: preferenceScore(e.email, c.domain) }))
+            .filter((e) => e.score > 1 && !addressIssue(e.email, c.domain)).sort((a, b) => b.score - a.score);
           if (ranked.length) {
             const pick = ranked[0];
             if (c.contact_email && c.contact_email !== pick.email) {
-              patch.notes = [c.notes, `Imported email ${c.contact_email} (${c.email_evidence_type || 'unverified'}) replaced by the address published on their site`].filter(Boolean).join('\n');
-              log.push(`Imported email ${c.contact_email} is not usable — using the published ${pick.email} instead`);
+              const why = replaceable ? (addressIssue(c.contact_email, c.domain)?.reason || 'no longer published on their site') : `${c.email_evidence_type || 'unverified'}`;
+              patch.notes = [c.notes, `Email ${c.contact_email} (${why}) replaced by the address published on their site`].filter(Boolean).join('\n');
+              log.push(`Email ${c.contact_email} is not usable (${why}) — using the published ${pick.email} instead`);
+              patch.mx_valid = null; patch.mx_state = null; patch.mx_provider = null; // checked again below for the new address
             }
             const isPartner = /^(partner|partners|partnerships|vendors)@/.test(pick.email);
             Object.assign(patch, {
@@ -174,11 +182,13 @@ export async function verifyCompany(id, { scan = true, useHubspot = true } = {})
     c = getCompany(id);
   }
 
-  // 3. MX record for the email domain (zero-credit)
+  // 3. Mail server for the email domain (zero-credit): it must be listed AND still exist
   if (c.contact_email) {
-    const mx = await hasMx(emailDomain(c.contact_email));
-    if (mx.ok !== null) patchCompany(id, { mx_valid: mx.ok ? 1 : 0, mx_checked_at: now });
-    log.push(`MX: ${mx.detail}`);
+    const mx = await mailServer(emailDomain(c.contact_email), { fresh: true });
+    if (mx.ok !== null) patchCompany(id, { mx_valid: mx.ok ? 1 : 0, mx_state: mx.state, mx_provider: mx.provider, mx_checked_at: now });
+    log.push(`Mail server: ${mx.detail}`);
+    const issue = addressIssue(c.contact_email, c.domain);
+    if (issue) log.push(`Address check: ${issue.reason}`);
     try {
       const auth = await mailAuth(emailDomain(c.contact_email));
       patchCompany(id, { mail_auth: JSON.stringify(auth) });
