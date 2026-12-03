@@ -585,11 +585,13 @@ const pct = (bad, sent) => (sent ? Math.round((bad / sent) * 1000) / 10 : 0);
  * normal  — real bounces at or under the limit (bounce_guard_percent, 5%)
  * careful — over the limit: at most bounce_careful_daily (5) new emails a day, each only to an address
  *           confirmed on their own website that day, so the rate can recover; follow-ups carry on
- * stopped — over twice the limit in the last 7 days, or 2+ refusals as spam in 7 days: nothing is sent
- *           until that ages out of the 7 days (then careful mode first)
+ * stopped — a short break: over twice the limit with a real bounce among the new emails of the last 2 days
+ *           (careful mode again 2 days after that bounce), or 2+ refusals as spam in 7 days (until one ages out)
  * The rate covers the last 7 days, or the last 30 new emails when fewer went out in 7 days (up to 30 days
- * back), so a quiet week does not forget a bad one. It decides only once 20+ new emails are in it.
+ * back), so a quiet week does not forget a bad one, and sending less (careful mode) does not make the same
+ * bounces weigh more. It decides only once 20+ new emails are in it.
  */
+const BREAK_MS = 2 * DAY_MS;
 export function bounceGuard(d = new Date()) {
   const on = getBool('bounce_guard_enabled');
   const limit = Math.max(0.5, getNum('bounce_guard_percent') || 5);
@@ -607,31 +609,24 @@ export function bounceGuard(d = new Date()) {
     if (s.sent > week.sent) window = `last ${s.sent} new emails`;
   }
   const rate = pct(s.bad, s.sent);
-  const weekRate = pct(week.bad, week.sent);
-  const stopFor = (w) => w.blocked >= 2 ? 'spam' : w.sent >= 20 && pct(w.bad, w.sent) > limit * 2 ? 'rate' : null;
-  let mode = 'normal'; let why = null;
+  // The newest real bounce (by when that email was sent), and the refusals as spam this week, newest first.
+  const lastBad = q.get(`SELECT MAX(m.sent_at) AS t FROM messages m WHERE ${intros} AND ${COUNTED} AND m.sent_at <= :now`, { now }).t;
+  const spam = q.all(`SELECT m.sent_at FROM messages m WHERE ${intros} AND m.status = 'bounced' AND m.bounce_type = 'blocked'
+    AND m.sent_at >= :since7 AND m.sent_at <= :now ORDER BY m.sent_at DESC`, { since7, now });
+  const recentBad = lastBad && d.getTime() - new Date(lastBad).getTime() < BREAK_MS;
+  let mode = 'normal'; let why = null; let resumes = null;
   if (on) {
-    why = stopFor(week);
+    if (spam.length >= 2) { why = 'spam'; resumes = new Date(new Date(spam[1].sent_at).getTime() + 7 * DAY_MS + 60_000).toISOString(); }
+    else if (s.sent >= 20 && rate > limit * 2 && recentBad) { why = 'rate'; resumes = new Date(new Date(lastBad).getTime() + BREAK_MS + 60_000).toISOString(); }
     if (why) mode = 'stopped';
     else if (s.sent >= 20 && rate > limit) mode = 'careful';
   }
-  const out = {
+  return {
     enabled: on, mode, why, paused: mode === 'stopped', careful: mode === 'careful', limit, carefulDaily,
     sent: s.sent, bounced: s.bad, rate, notCounted: s.anyb - s.bad, window,
-    week: { sent: week.sent, bounced: week.bad, blocked: week.blocked, rate: weekRate },
-    resumes: null,
+    week: { sent: week.sent, bounced: week.bad, blocked: week.blocked, rate: pct(week.bad, week.sent) },
+    resumes,
   };
-  if (mode === 'stopped') {
-    // When it starts again by itself (in careful mode) if nothing more bounces: as old emails leave the 7 days.
-    const rows = q.all(`SELECT m.sent_at, (${COUNTED}) AS bad, (m.status = 'bounced' AND m.bounce_type = 'blocked') AS blocked FROM messages m
-      WHERE ${intros} AND m.sent_at >= :since7 AND m.sent_at <= :now ORDER BY m.sent_at`, { since7, now });
-    const left = { sent: week.sent, bad: week.bad, blocked: week.blocked };
-    for (const r of rows) {
-      left.sent--; left.bad -= r.bad; left.blocked -= r.blocked;
-      if (!stopFor(left)) { out.resumes = new Date(new Date(r.sent_at).getTime() + 7 * DAY_MS + 60_000).toISOString(); break; }
-    }
-  }
-  return out;
 }
 
 const lastSentAt = () => q.get("SELECT MAX(sent_at) AS t FROM messages WHERE status IN ('sent','bounced')").t;

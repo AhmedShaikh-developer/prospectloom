@@ -46,37 +46,58 @@ const B_HARD = /(\b5\.1\.\d{1,2}\b|\b5\.4\.(1|4|6|310|312)\b|\b5\.2\.1\b|user un
 // only the null MX form (556 5.1.10, RFC 7505) means the whole domain takes no email.
 const B_DOMAIN = /(host or domain name not found|domain (name )?not found|name service error|no mx\b|null mx|\b5\.1\.2\b|\b556[ -]5\.1\.10\b|\b5\.4\.4\b|unrouteable|unable to route|host not found|bad destination)/i;
 const B_BLOCKED = /(spam|blacklist|blocklist|block list|listed (at|in|on|by)|spamhaus|barracuda|reputation|\b5\.7\.(1|23|25|26|27|28|350|509|510|511|606|705|708|750)\b|policy (violation|reasons|rejection)|rejected for policy|content rejected|message (was )?(blocked|rejected) (due|because|by|as)|(sender|ip|client host)( address)?( \[[^\]]*\])? (is |was )?(blocked|rejected|listed)|dmarc|spf (check )?fail|not authori[sz]ed to send|unauthenticated)/i;
+// The sending server gave up after retrying for a day or more: their server never accepted or refused the address.
+const B_EXPIRED = /(\b5\.4\.7\b|next delivery time|delivery time expired|message expired|retry (time(out)?|period) (exceeded|expired)|been in the queue too long|i['’]?ve been trying (to deliver|for)|maximum (queue )?time exceeded|too long in queue)/i;
 const B_SOFT = /(mailbox (is )?full|over ?quota|quota exceeded|insufficient (system )?storage|\b5\.2\.2\b|\b4\.\d{1,2}\.\d{1,3}\b|\b4\d\d[ -]|temporar(y|ily)|try again later|too many (connections|messages|recipients)|maximum number of concurrent|rate limit|greylist|graylist|deferred|timed? ?out|connection (refused|timed out|reset))/i;
 
 export const BOUNCE_TYPES = {
   hard: 'The address or its domain does not exist',
   forward: 'Delivered, but their own forwarding rule failed (not counted against you)',
+  expired: 'Their server did not take it for over a day, so the sending server gave up (not counted against you)',
   blocked: 'Their mail server refused our email (spam or policy filter)',
   soft: 'Temporary problem: mailbox full or server busy (not counted against you)',
   delay: 'Only a warning: delivery is delayed, the server keeps trying',
 };
 
-/** delay | forward | hard | blocked | soft — anything unclear is treated as hard (the safe side). */
-export function bounceType({ subject = '', text = '' } = {}) {
+const inbox = (e) => String(e || '').toLowerCase().split('@')[0].replace(/\+.*$/, '');
+/** The address the bounce is about (its Final-Recipient line), when it is a normal email address. */
+function failedRecipient(text) {
+  const m = String(text || '').match(/Final-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i);
+  const e = m ? m[1].toLowerCase() : '';
+  return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(e) && !/^imcea/.test(e) ? e : null;
+}
+
+/**
+ * delay | forward | expired | hard | blocked | soft — anything unclear is treated as hard (the safe side).
+ * sentTo: the address we emailed. When the bounce is about a different mailbox (orders@ passed it on to pat@,
+ * and pat@ does not exist), our email was accepted and their own forwarding failed: 'forward'.
+ */
+export function bounceType({ subject = '', text = '', sentTo = '' } = {}) {
   const t = `${subject}\n${text}`;
-  if (B_DELAY.test(t) && !/(permanent(ly)?|could not be delivered|wasn['’]t delivered|undeliverable|failed permanently|delivery (has )?failed)/i.test(t)) return 'delay';
+  if (B_DELAY.test(t) && !/(permanent(ly)?|could not be delivered|wasn['’]t delivered|undeliverable|failed permanently|delivery (has )?failed|no further attempts|will be deleted)/i.test(t)) return 'delay';
   if (B_FORWARD.test(t)) return 'forward';
-  if (B_HARD.test(t)) return 'hard';
-  if (B_BLOCKED.test(t)) return 'blocked';
-  if (B_SOFT.test(t)) return 'soft';
-  return 'hard';
+  let kind = B_HARD.test(t) ? 'hard' : B_EXPIRED.test(t) ? 'expired' : B_BLOCKED.test(t) ? 'blocked' : B_SOFT.test(t) ? 'soft' : 'hard';
+  const failed = sentTo ? failedRecipient(text) : null;
+  if ((kind === 'hard' || kind === 'blocked') && failed && inbox(failed) !== inbox(sentTo)) kind = 'forward';
+  return kind;
 }
 /** The whole domain cannot receive email (as opposed to one mailbox). */
 export const domainBounce = (text) => B_DOMAIN.test(String(text || ''));
 
-/** Bounces recorded before bounce types existed: read the stored bounce text again (it does not change suppressions). */
+/**
+ * Read stored bounces again: ones recorded before bounce types existed get a type, and "hard" ones that newer
+ * rules recognise as a forwarding failure or a delivery that expired are corrected (both stay suppressed).
+ * Returns how many changed.
+ */
 export function backfillBounceTypes() {
   let n = 0;
-  for (const m of q.all("SELECT id FROM messages WHERE status = 'bounced' AND bounce_type IS NULL")) {
+  for (const m of q.all("SELECT id, to_email, bounce_type FROM messages WHERE status = 'bounced' AND (bounce_type IS NULL OR bounce_type = 'hard')")) {
     const r = q.get("SELECT id, subject, snippet FROM replies WHERE message_ref = :id AND classification = 'bounce' ORDER BY id DESC LIMIT 1", { id: m.id });
-    let kind = r ? bounceType({ subject: r.subject, text: r.snippet }) : 'hard';
+    let kind = r ? bounceType({ subject: r.subject, text: r.snippet, sentTo: m.to_email }) : 'hard';
     if (kind === 'delay') kind = 'hard'; // it was recorded as a bounce: keep it counted
-    q.run('UPDATE messages SET bounce_type = :k WHERE id = :id', { k: kind, id: m.id });
+    if (m.bounce_type === 'hard' && !['forward', 'expired'].includes(kind)) continue; // only these two corrections
+    if (kind === m.bounce_type) continue;
+    q.run('UPDATE messages SET bounce_type = :k, status_reason = :r WHERE id = :id', { k: kind, r: `Bounce received: ${BOUNCE_TYPES[kind]}`, id: m.id });
     if (r) q.run('UPDATE replies SET bounce_type = :k WHERE id = :id', { k: kind, id: r.id });
     n++;
   }
@@ -203,11 +224,12 @@ export function processInbound(msg) {
   let classification = classify({ from, subject: msg.subject, text: msg.text, headers: msg.headers });
   let target = null;
   let bouncedEmail = '';
-  const kind = classification === 'bounce' ? bounceType({ subject: msg.subject, text: msg.text }) : null;
+  let kind = null;
   if (classification === 'bounce') {
     bouncedEmail = extractBouncedRecipient(msg.text);
     if (bouncedEmail) target = q.get("SELECT * FROM messages WHERE to_email = :e AND status = 'sent' ORDER BY sent_at DESC LIMIT 1", { e: bouncedEmail });
     if (!target) target = matchMessage({ inReplyTo: msg.inReplyTo, references: msg.references });
+    kind = bounceType({ subject: msg.subject, text: msg.text, sentTo: target?.to_email });
   } else {
     target = matchMessage({ inReplyTo: msg.inReplyTo, references: msg.references, from });
   }
@@ -234,10 +256,10 @@ export function processInbound(msg) {
   switch (classification) {
     case 'bounce': {
       if (kind === 'delay') break; // a warning only: their server is still trying, nothing has failed
-      const email = bouncedEmail || target.to_email;
+      const email = target.to_email; // the address we emailed (a forwarding failure names their other mailbox)
       q.run("UPDATE messages SET status = 'bounced', status_reason = :r, bounce_type = :k WHERE id = :id", { r: `Bounce received: ${BOUNCE_TYPES[kind]}`, k: kind, id: target.id });
-      if (kind === 'hard' || kind === 'forward') {
-        // The address does not reach anyone: never email it again.
+      if (kind === 'hard' || kind === 'forward' || kind === 'expired') {
+        // The address does not reach anyone (or their server would not take it for a day): never email it again.
         q.run("UPDATE companies SET status = 'BOUNCED', status_reason = :r, updated_at = :now WHERE id = :cid", { r: `Bounce for ${email}: ${BOUNCE_TYPES[kind]}`, now, cid: companyId });
         addSuppression({ kind: 'email', value: email, reason: 'bounce', source: 'imap' });
         cancelPending('Address bounced');

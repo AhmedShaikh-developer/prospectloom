@@ -85,6 +85,12 @@ const DSN = {
   forward: "Your email couldn't be forwarded from info@cafe-example.com to another email address.\nRemote server returned '550 5.7.520 Access denied, Your organization does not allow external forwarding.'",
   spam: '554 5.7.1 Service unavailable; Client host [192.0.2.7] blocked using Spamhaus',
   delay: 'Delivery Status Notification (Delay)\nThis is a warning message only. The server will retry for another 3 days.',
+  // the sending server gave up: their server never took the email within a day
+  expired: 'The message was received at Tue, 1 Dec 2026 15:24:37 +0000\nfrom sender@sender-example.com and addressed to info@salon-example.com.\nStatus: 551 5.4.7 Next delivery time PT94878.7S > PT86400S\nThe message will be deleted from the queue.\nNo further attempts will be made to deliver it.\nAction: failed\nStatus: 5.4.7',
+  // the same sending server, but their server said the mailbox does not exist: a real bounce
+  relayHard: 'The message was received at Tue, 1 Dec 2026 15:24:37 +0000\nStatus: 550 5.1.1 <info@salon-example.com>: Recipient address rejected: User unknown\nThe message will be deleted from the queue.\nNo further attempts will be made to deliver it.\nFinal-Recipient: rfc822;info@salon-example.com',
+  // we emailed orders@, their account passed it on to pat@, and pat@ does not exist
+  alias: '** Address not found **\nYour message wasn\'t delivered to pat@grill-example.com because the address couldn\'t be found.\nFinal-Recipient: rfc822; pat@grill-example.com\nAction: failed\nStatus: 5.1.3',
 };
 test('bounce types: address gone, refused as spam, temporary, forwarding failure, a delay warning', () => {
   assert.equal(bounceType({ text: DSN.domainGone }), 'hard');
@@ -103,6 +109,12 @@ test('bounce types: address gone, refused as spam, temporary, forwarding failure
   assert.equal(bounceType({ text: DSN.spam }), 'blocked');
   assert.equal(bounceType({ subject: 'Delivery Status Notification (Delay)', text: DSN.delay }), 'delay');
   assert.equal(bounceType({ subject: 'Undelivered Mail Returned to Sender', text: '' }), 'hard', 'unclear is treated as a real bounce');
+  assert.equal(bounceType({ text: DSN.expired }), 'expired');
+  assert.equal(bounceType({ text: DSN.relayHard }), 'hard', '"no further attempts" alone does not make it an expired delivery');
+  assert.equal(bounceType({ text: DSN.alias, sentTo: 'orders@grill-example.com' }), 'forward', 'a bounce about another of their mailboxes');
+  assert.equal(bounceType({ text: DSN.alias, sentTo: 'pat@grill-example.com' }), 'hard');
+  assert.equal(bounceType({ text: DSN.alias, sentTo: 'Pat+news@grill-example.com' }), 'hard', 'case and +tags are the same mailbox');
+  assert.equal(bounceType({ text: 'Final-Recipient: rfc822; info@grill-example.local\n550 5.1.1 User unknown', sentTo: 'info@grill-example.com' }), 'hard', 'an internal name for the same inbox');
 });
 
 test('each bounce type is handled its own way: only gone addresses are suppressed; a delay changes nothing', () => {
@@ -123,6 +135,14 @@ test('each bounce type is handled its own way: only gone addresses are suppresse
   const spam = run(DSN.spam);
   assert.equal(msg(spam.id).bounce_type, 'blocked'); assert.equal(spam.supp, false); assert.equal(msg(spam.fu).status, 'cancelled');
   assert.ok(q.get("SELECT 1 FROM activity WHERE action = 'deliverability_alert' AND company_id = :c", { c: spam.cid }));
+  const exp = run(DSN.expired);
+  assert.equal(msg(exp.id).bounce_type, 'expired'); assert.equal(co(exp.cid).status, 'BOUNCED'); assert.ok(exp.supp);
+  // a forwarding failure inside their company: the address WE emailed is the one not to email again
+  const ac = company({ status: 'SENT', domain: 'grill-example.com', email: 'orders@grill-example.com' });
+  const am = message(ac, 'intro', 'sent', { mid: '<alias1@sender-example.com>' });
+  const ar = processInbound({ messageId: '<dsn-alias@relay>', from: 'mailer-daemon@googlemail.com', subject: 'Delivery Status Notification (Failure)', text: DSN.alias, inReplyTo: '<alias1@sender-example.com>', date: new Date().toISOString() });
+  assert.equal(ar.bounceType, 'forward'); assert.equal(msg(am).bounce_type, 'forward');
+  assert.ok(q.get("SELECT 1 FROM suppressions WHERE kind = 'email' AND value = :e", { e: msg(am).to_email }));
   const delay = run(DSN.delay, 'Delivery Status Notification (Delay)');
   assert.equal(delay.r.bounceType, 'delay'); assert.equal(msg(delay.id).status, 'sent'); assert.equal(co(delay.cid).status, 'SENT'); assert.equal(msg(delay.fu).status, 'approved');
   assert.equal(q.get('SELECT handled FROM replies WHERE id = :id', { id: delay.r.replyId }).handled, 1);
@@ -145,10 +165,23 @@ test('older bounces get their type from the stored bounce text (unclear ones sta
   assert.ok(backfillBounceTypes() >= 2);
   assert.equal(msg(a).bounce_type, 'forward');
   assert.equal(msg(b).bounce_type, 'hard');
+  // "hard" bounces read again with newer rules: an expired delivery is corrected; a real one stays
+  const stored = (text) => {
+    const id = message(cid, 'intro', 'bounced', { bt: 'hard' });
+    q.run("INSERT INTO replies (company_id, message_ref, from_email, subject, snippet, classification, message_id, received_at) VALUES (:c, :m, 'postmaster@x', 'Undeliverable', :s, 'bounce', :mid, :at)",
+      { c: cid, m: id, s: text, mid: `<re${id}>`, at: new Date().toISOString() });
+    return id;
+  };
+  const e = stored(DSN.expired); const h = stored(DSN.mailboxGone); const s2 = stored(DSN.busy);
+  assert.equal(backfillBounceTypes(), 1);
+  assert.equal(msg(e).bounce_type, 'expired');
+  assert.equal(msg(h).bounce_type, 'hard');
+  assert.equal(msg(s2).bounce_type, 'hard', 'only the two new corrections are made to a stored hard bounce');
+  assert.equal(backfillBounceTypes(), 0, 'nothing changes the second time');
 });
 
 // ---------------------------------------------------------------- 4. the bounce guard
-test('bounce guard: only real bounces count; careful above 5%, a full stop above 10% or after 2 spam refusals', () => {
+test('bounce guard: only real bounces count; careful above 5%, a 2-day break when a new bounce takes it over 10%, a stop after 2 spam refusals', () => {
   q.run('DELETE FROM messages');
   const cid = company({ status: 'SENT' });
   const add = (status, bt = null, ago = 3600_000) => message(cid, 'intro', status, { bt, sent: new Date(Date.now() - ago).toISOString() });
@@ -167,9 +200,23 @@ test('bounce guard: only real bounces count; careful above 5%, a full stop above
   g = bounceGuard();
   assert.equal(g.mode, 'stopped'); assert.equal(g.why, 'rate'); assert.equal(g.paused, true); // 6/45 = 13%
   assert.ok(g.resumes && new Date(g.resumes) > new Date(), 'it says when it starts again');
-  // after the bad week has passed, a stop turns into careful mode first (the last 30 new emails still show it)
+  // the break lasts 2 days after the newest bounce, then careful mode carries on by itself
+  assert.equal(bounceGuard(new Date(Date.now() + 46 * 3600_000)).mode, 'stopped');
+  const after = bounceGuard(new Date(Date.now() + 49 * 3600_000));
+  assert.equal(after.mode, 'careful'); assert.equal(after.paused, false);
+  assert.ok(Math.abs(new Date(g.resumes) - (Date.now() - 3600_000 + 2 * 86400_000)) < 120_000, 'resumes = 2 days after the newest bounce');
+  // after the bad week has passed it is still careful (the last 30 new emails still show it), never stuck
   const later = bounceGuard(new Date(Date.now() + 7 * 86400_000 + 3 * 3600_000));
   assert.equal(later.mode, 'careful'); assert.match(later.window, /last 30/);
+  // sending less in careful mode does not make the same bounces weigh more: a quiet week of a few emails
+  // with old bounces in it is judged on the last 30, and only a NEW bounce can bring a break
+  q.run('DELETE FROM messages');
+  const day = 86400_000;
+  for (let i = 0; i < 36; i++) add('sent', null, 9 * day);
+  add('bounced', 'hard', 5 * day); add('bounced', 'hard', 4 * day); add('bounced', 'hard', 3 * day);
+  for (let i = 0; i < 24; i++) add('sent', null, 2 * day - i * 3600_000);
+  g = bounceGuard(); // the last 7 days: 3 of 27 = 11.1%, but no bounce in 2 days: careful, not stopped
+  assert.equal(g.mode, 'careful'); assert.equal(g.window, 'last 30 new emails'); assert.equal(g.bounced, 3);
   // 2 refusals as spam in a week stop sending, even with few bounces otherwise
   q.run('DELETE FROM messages');
   for (let i = 0; i < 10; i++) add('sent');

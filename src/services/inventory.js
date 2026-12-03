@@ -109,8 +109,8 @@ export function blockers() {
   const bg = bounceGuard();
   if (bg.paused) {
     out.push({ severity: 'critical', area: 'Deliverability', message: bg.why === 'spam'
-      ? `Sending stopped: ${bg.week.blocked} mail servers refused our emails as spam or for policy this week. It starts again in careful mode once that is out of the last 7 days.`
-      : `Sending stopped: ${bg.week.bounced} of ${bg.week.sent} new emails this week really bounced (${bg.week.rate}%). It starts again in careful mode once that is out of the last 7 days.`, link: '#/replies' });
+      ? `Sending stopped: ${bg.week.blocked} mail servers refused our emails as spam or for policy this week. It starts again in careful mode once one is out of the last 7 days.`
+      : `Short break: ${bg.bounced} of ${bg.sent} recent new emails really bounced (${bg.rate}%), one in the last 2 days. Careful mode starts by itself 2 days after that bounce.`, link: '#/replies' });
   } else if (bg.careful) {
     out.push({ severity: 'medium', area: 'Deliverability', message: `Careful mode: ${bg.rate}% of recent new emails really bounced (${bg.bounced}/${bg.sent}). Up to ${bg.carefulDaily} new emails a day, only to addresses confirmed on their website just before sending, until it is under ${bg.limit}%.`, link: '#/replies' });
   }

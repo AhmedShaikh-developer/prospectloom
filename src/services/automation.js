@@ -147,9 +147,9 @@ function sendingState(now) {
   if (!getBool('auto_send_enabled') && !getBool('autopilot_enabled')) return { ...row, state: 'off', reason: 'Automatic sending is off. Approved emails wait until you press Send.' };
   const bg = bounceGuard();
   if (bg.paused) {
-    const why = bg.why === 'spam' ? `${bg.week.blocked} mail servers refused our emails as spam or for policy this week`
-      : `${bg.week.bounced} of the ${bg.week.sent} new emails of the last 7 days really bounced (${bg.week.rate}%, more than twice your ${bg.limit}% limit)`;
-    return { ...row, state: 'paused', guard: 'stopped', reason: `Stopped to protect your domain: ${why}. Follow-ups wait too. Temporary problems and forwarding failures are not counted. It starts again by itself in careful mode once that is out of the last 7 days, if nothing more bounces.`,
+    const why = bg.why === 'spam' ? `${bg.week.blocked} mail servers refused our emails as spam or for policy this week. It starts again by itself in careful mode once one of those is out of the last 7 days`
+      : `${bg.bounced} of the ${bg.window === '7 days' ? `${bg.sent} new emails of the last 7 days` : bg.window} really bounced (${bg.rate}%, more than twice your ${bg.limit}% limit), the newest within the last 2 days. A 2-day break, then careful mode by itself`;
+    return { ...row, state: 'paused', guard: 'stopped', reason: `Short break to protect your domain: ${why}. Follow-ups wait too. Temporary problems, forwarding failures and deliveries that expired are not counted.`,
       next: bg.resumes, nextLabel: 'Starts again (careful mode)', fix: { href: '#/replies', text: 'See bounces' } };
   }
   const mp = mailPause();

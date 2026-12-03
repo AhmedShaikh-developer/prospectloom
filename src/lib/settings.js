@@ -29,7 +29,7 @@ export const DEFAULT_SETTINGS = {
   allow_provider_emails: '0',
   // Bounce guard: counts only real bounces (address/domain gone, refused as spam). Above bounce_guard_percent it
   // switches to careful mode (bounce_careful_daily new emails a day, only to addresses re-checked on their own
-  // website first); above twice that, or 2+ spam refusals in a week, it stops until that clears. Min. 20 sent.
+  // website first); a new bounce above twice that gives a 2-day break; 2+ spam refusals in a week stop it. Min. 20 sent.
   bounce_guard_enabled: '1',
   bounce_guard_percent: '5',
   bounce_careful_daily: '5',
