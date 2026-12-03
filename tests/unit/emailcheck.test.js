@@ -91,6 +91,11 @@ test('bounce types: address gone, refused as spam, temporary, forwarding failure
   assert.equal(domainBounce(DSN.domainGone), true);
   assert.equal(bounceType({ text: DSN.mailboxGone }), 'hard');
   assert.equal(domainBounce(DSN.mailboxGone), false);
+  // Microsoft Exchange: one mailbox missing (5.1.10 RecipientNotFound) is not a dead domain; a null MX (556 5.1.10) is
+  const exchange = "info@realty-example.com\nRemote Server returned '550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup'";
+  assert.equal(bounceType({ text: exchange }), 'hard');
+  assert.equal(domainBounce(exchange), false);
+  assert.equal(domainBounce('556 5.1.10 Recipient address rejected: domain does not accept mail'), true);
   assert.equal(bounceType({ text: DSN.userUnknown }), 'hard');
   assert.equal(bounceType({ text: DSN.busy }), 'soft');
   assert.equal(bounceType({ text: DSN.full }), 'soft');
